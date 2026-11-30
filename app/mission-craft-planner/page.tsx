@@ -49,7 +49,7 @@ import {
 import { plannerPlanFueling, writeSavedPlannerPlanLaunches } from "../../lib/preplan-import";
 import { planLaunchProgress, type LaunchRecord, type PlanLaunchProgress } from "../../lib/launch-progress";
 import useHighsWorker from "../../lib/use-highs-worker";
-import { planForTarget, computeMonolithicPaths, type PlanBudget, type PlannerProgressEvent } from "../../lib/planner";
+import { planForTarget, computeMonolithicPaths, type PlanBudget, type PlannerProgressEvent, type PlannerResult } from "../../lib/planner";
 import { createDemoProfile, isBlankEid } from "../../lib/demo-profile";
 import type { LootJson } from "../../lib/loot-data";
 import type { DubcapPlan, DubcapScheduleBlock } from "../../lib/dubcap";
@@ -344,6 +344,8 @@ type SolveSnapshotRequest = {
   dubcapStartMs?: number;
   /** Snapshot files only: how far ahead the start was, in seconds; the plan moved ships in the air on that much. */
   startDelaySeconds?: number;
+  /** With a finish time: the sleep hours the plan was fit to (sends only while awake); left out otherwise. */
+  sleepWindow?: SleepWindow;
   /** Path of Virtue only: the shift-cap slider and the Initial Tank toggle. */
   virtueShiftCap?: number;
   virtueStartTank?: VirtueTankStartMode;
@@ -501,6 +503,10 @@ function storePlanFile(raw: string, deviceEid: string): string | null {
   const requestInputs: SolveSnapshotRequest = { ...request };
   delete requestInputs.finishWithinSeconds;
   delete requestInputs.startDelaySeconds;
+  // Sleep hours only belong to the request with a finish time (otherwise they're the timeline's).
+  if (requestInputs.finishByMs == null) {
+    delete requestInputs.sleepWindow;
+  }
   const lastSolveRequest: LastSolveInputs = {
     ...requestInputs,
     eid: demo ? "" : deviceEid,
@@ -1299,6 +1305,7 @@ function buildMissionSegments(plan: PlanResponse["plan"]): MissionSegments {
       return a.label.localeCompare(b.label);
     });
 
+  const prepRows = allocatePrepLaunches(plan).byPrep;
   const prepSegments: TimelineSegment[] = plan.progression.prepLaunches
     .map((prep, index): TimelineSegment | null => {
       const launches = Math.max(0, Math.round(prep.launches));
@@ -1310,7 +1317,7 @@ function buildMissionSegments(plan: PlanResponse["plan"]): MissionSegments {
       return {
         id: `prep:${index}:${prep.ship}:${prep.durationType}`,
         label: `${titleCaseShip(prep.ship)} ${durationTypeLabel(prep.durationType)}`,
-        subtitle: prep.reason,
+        subtitle: `${prepReasonLabel(prep.reason)} · ${prepTargetsLabel(plan, prepRows[index])}`,
         launches,
         durationSeconds,
         totalSlotSeconds,
@@ -1552,7 +1559,7 @@ function dubcapBlockLook(plan: PlanResponse["plan"], block: DubcapScheduleBlock,
   return {
     id,
     label: `${titleCaseShip(block.ship)} ${durationTypeWithLevelLabel(block.durationType, block.level)}`,
-    subtitle: `${block.fueling ? "Partly fueled · " : ""}${block.locked ? "Locked · " : ""}${block.isPrep ? "Prep" : afxIdToTargetFamilyName(block.targetAfxId ?? 10000)}${block.dubcap ? ` · dubcap ×${plan.dubcap?.multiplier ?? 2}` : ""}`,
+    subtitle: `${block.fueling ? "Partly fueled · " : ""}${block.locked ? "Locked · " : ""}${block.isPrep ? `Prep · ${afxIdToTargetFamilyName(block.targetAfxId ?? 10000)}` : afxIdToTargetFamilyName(block.targetAfxId ?? 10000)}${block.dubcap ? ` · dubcap ×${plan.dubcap?.multiplier ?? 2}` : ""}`,
     phase,
     color: colors.get(colorKey) ?? prepTimelineColor(colorKey),
   };
@@ -1830,6 +1837,38 @@ function virtueClockParts(plan: PlanResponse["plan"], view: VirtueTankPlanView):
   return { input: { laneFreeSeconds: inAir.map((seed) => seed.seconds), stages }, display, inAir };
 }
 
+/**
+ * The plan on the clock (sends only while the player is up, a dubcap at its
+ * expected start), or null when neither applies and the timelines draw as
+ * the plan has them.
+ */
+function buildPlanClock(
+  plan: PlanResponse["plan"],
+  virtueView: VirtueTankPlanView | null,
+  options: { startMs: number; sleep: SleepWindow | null; dubcapAnchorMs: number | null; finishByMs: number | null }
+): PlanClock | null {
+  const anchorMs = plan.dubcap && !plan.dubcap.live ? options.dubcapAnchorMs : null;
+  if (!options.sleep && anchorMs == null) {
+    return null;
+  }
+  const parts = plan.dubcap
+    ? dubcapClockParts(plan, anchorMs != null ? (anchorMs - options.startMs) / 1000 : null)
+    : virtueView
+      ? virtueClockParts(plan, virtueView)
+      : mainFarmClockParts(plan);
+  if (!parts) {
+    return null;
+  }
+  const input: ClockScheduleInput = {
+    ...parts.input,
+    startMs: options.startMs,
+    sleep: options.sleep,
+    awakeForSeconds: AWAKE_AT_START_SECONDS,
+    ...(options.finishByMs != null ? { finishBySeconds: (options.finishByMs - options.startMs) / 1000 } : {}),
+  };
+  return { ...parts, input, schedule: scheduleAroundSleep(input) };
+}
+
 function clockAt(startMs: number, seconds: number): string {
   return formatClockTime(new Date(startMs + seconds * 1000), startMs);
 }
@@ -1997,10 +2036,11 @@ function ClockSummary({
   const nameOf = (key: string) => display.get(key)?.label ?? key;
   const prepEnd = Math.max(0, ...schedule.sends.filter((send) => !send.event).filter((send) => !schedule.event || send.startSeconds < schedule.event.startSeconds).map((send) => send.endSeconds));
   const lateForEvent = dubcapAnchorMs != null && schedule.event && prepEnd > schedule.event.startSeconds + 60;
-  // Only a start that gets the plan done sooner is worth a mention: a wait overnight is just sleep.
+  // Only a start that gets the plan done sooner is worth a mention: a wait overnight is just sleep,
+  // and a plan done while you sleep is done when you get up.
   const better = bestStart && bestStart.best.offsetSeconds > 0 &&
     startMs + bestStart.best.offsetSeconds * 1000 > Date.now() &&
-    bestStart.best.finishSeconds < bestStart.current.finishSeconds - 30 * 60
+    bestStart.best.collectSeconds < bestStart.current.collectSeconds - 30 * 60
     ? bestStart.best
     : null;
   return (
@@ -2069,8 +2109,8 @@ function ClockSummary({
           {better.schedule.waits.length === 0
             ? "no relaunch waits for the morning"
             : `only ${pluralize(better.schedule.waits.length, "relaunch waits", "relaunches wait")} for the morning`}
-          , and the last ship is back{" "}
-          {formatDurationFromHours((bestStart!.current.finishSeconds - better.finishSeconds) / 3600)} sooner.{" "}
+          , and you have the last ship back{" "}
+          {formatDurationFromHours((bestStart!.current.collectSeconds - better.collectSeconds) / 3600)} sooner.{" "}
           <button type="button" className={styles.clockHintButton} onClick={() => onUseStart(startMs + better.offsetSeconds * 1000)}>
             Start then
           </button>
@@ -2615,16 +2655,16 @@ function buildVirtueTankPlanView(
     const subtitle = mission
       ? `${unit.locked ? "Locked · " : ""}${afxIdToTargetFamilyName(mission.targetAfxId)}${
           mission.dubcap ? ` · dubcap ×${plan.dubcap?.multiplier ?? 2}` : ""
-        }`
+        }${unit.isPrep && !unit.locked && prepReason ? ` · ${prepReasonLabel(prepReason)}` : ""}`
       : unit.preFueled
         ? `Partly fueled · ${afxIdToTargetFamilyName(unit.targetAfxId ?? 10000)}${
             plan.dubcap?.lanes.some((lane) => lane.some((block) => block.fueling)) ? ` · dubcap ×${plan.dubcap.multiplier}` : ""
           } · add the rest and launch`
       : unit.isPrep && prepReason
-        ? prepReasonLabel(prepReason)
+        ? `${prepReasonLabel(prepReason)} · Untargeted`
         : unit.targetAfxId != null
           ? afxIdToTargetFamilyName(unit.targetAfxId)
-          : "Ship prep";
+          : "Ship prep · Untargeted";
     const colorKey = mission ? missionColorKey(mission) : `prep|${unit.ship}|${unit.durationType}`;
     units.set(unit.id, {
       unit,
@@ -4192,7 +4232,8 @@ function launchDoneAllocator(progress: PlanLaunchProgress | null, plan: PlanResp
 function renderMissionTableRow(
   mission: PlanMissionRow,
   missionIndex: number,
-  targetOverride: string | null,
+  /** What some or all of the row's launches level up or unlock (missionLevelingNoteByIndex). */
+  levelingNote: string | null,
   options: {
     key: string;
     launches?: number;
@@ -4203,8 +4244,8 @@ function renderMissionTableRow(
     lockedLaunches?: number;
   }
 ) {
-  const targetLabel = targetOverride || afxIdToTargetFamilyName(mission.targetAfxId);
-  const targetItemKey = targetOverride ? null : afxIdToItemKey(mission.targetAfxId);
+  const targetLabel = afxIdToTargetFamilyName(mission.targetAfxId);
+  const targetItemKey = afxIdToItemKey(mission.targetAfxId);
   const targetIconUrl = targetItemKey ? itemKeyToIconUrl(targetItemKey) : null;
   const launches = options.launches ?? mission.launches;
   const lockedCount = mission.inAir ? 0 : Math.min(launches, options.lockedLaunches ?? mission.lockedLaunches ?? 0);
@@ -4253,6 +4294,7 @@ function renderMissionTableRow(
           )}
           <div>
             <div>{targetLabel}</div>
+            {levelingNote && <div className="muted" style={{ fontSize: 11 }}>{levelingNote}</div>}
           </div>
         </div>
       </td>
@@ -4306,13 +4348,13 @@ function renderMissionTableRow(
 function VirtueTankMissionRows({
   view,
   plan,
-  targetOverrideByIndex,
+  levelingNoteByIndex,
   inventory,
   progress,
 }: {
   view: VirtueTankPlanView;
   plan: PlanResponse["plan"];
-  targetOverrideByIndex: Map<number, string>;
+  levelingNoteByIndex: Map<number, string>;
   /** The profile's inventory, for ranking yields by what missions must still bring. */
   inventory: Record<string, number> | null;
   /** Launches flown since the plan was built, once checked. */
@@ -4385,7 +4427,7 @@ function VirtueTankMissionRows({
                 return renderMissionTableRow(
                   mission,
                   row.missionIndex,
-                  targetOverrideByIndex.get(row.missionIndex) || null,
+                  levelingNoteByIndex.get(row.missionIndex) || null,
                   {
                     key: `${tank.index}:${row.key}`,
                     launches: row.launches,
@@ -4449,7 +4491,7 @@ function VirtueTankMissionRows({
             </th>
           </tr>
           {unpackedRows.map(([missionIndex, mission]) =>
-            renderMissionTableRow(mission, missionIndex, targetOverrideByIndex.get(missionIndex) || null, {
+            renderMissionTableRow(mission, missionIndex, levelingNoteByIndex.get(missionIndex) || null, {
               key: `none:${missionIndex}`,
               yields: rankedYields.get(missionIndex),
               done: allocator?.mission(missionIndex, mission.launches),
@@ -4533,7 +4575,7 @@ function detailsText(details: unknown): string {
 }
 
 function prepReasonLevel(reason: string): number | null {
-  const match = reason.match(/\blevel\s+(\d+)\b/i);
+  const match = reason.match(/\blevel\s+(\d+)\b/i) ?? reason.match(/\bto max \(\d+\s*→\s*(\d+)\)/i);
   if (!match) {
     return null;
   }
@@ -4542,6 +4584,52 @@ function prepReasonLevel(reason: string): number | null {
     return null;
   }
   return Math.round(parsed);
+}
+
+/**
+ * The mission rows that fly each prep (leveling or unlock) launch: rows of its
+ * ship and length in plan order, past in-air and dubcap rows. Prep launches
+ * with no row have no drops the plan counts.
+ */
+function allocatePrepLaunches(plan: PlanResponse["plan"]): {
+  /** Per progression.prepLaunches entry: the rows it flies on. */
+  byPrep: Array<Array<{ missionIndex: number; launches: number }>>;
+  byMission: Map<number, { launches: number; reasons: Set<string> }>;
+} {
+  const byPrep = plan.progression.prepLaunches.map(() => [] as Array<{ missionIndex: number; launches: number }>);
+  const byMission = new Map<number, { launches: number; reasons: Set<string> }>();
+  const roomByMission = plan.missions.map((mission) =>
+    mission.inAir || mission.dubcap ? 0 : Math.max(0, Math.round(mission.launches))
+  );
+  plan.progression.prepLaunches.forEach((prep, prepIndex) => {
+    let left = Math.max(0, Math.round(prep.launches));
+    plan.missions.forEach((mission, missionIndex) => {
+      if (left <= 0 || mission.ship !== prep.ship || mission.durationType !== prep.durationType) {
+        return;
+      }
+      const taken = Math.min(left, roomByMission[missionIndex]);
+      if (taken <= 0) {
+        return;
+      }
+      roomByMission[missionIndex] -= taken;
+      left -= taken;
+      byPrep[prepIndex].push({ missionIndex, launches: taken });
+      const entry = byMission.get(missionIndex) ?? { launches: 0, reasons: new Set<string>() };
+      entry.launches += taken;
+      entry.reasons.add(prep.reason);
+      byMission.set(missionIndex, entry);
+    });
+  });
+  return { byPrep, byMission };
+}
+
+/**
+ * The targets a prep launch's rows fly. With no row, none of its drops count
+ * toward the plan, so no target speeds it up: untargeted, for the better drops.
+ */
+function prepTargetsLabel(plan: PlanResponse["plan"], rows: Array<{ missionIndex: number }>): string {
+  const names = Array.from(new Set(rows.map((row) => afxIdToTargetFamilyName(plan.missions[row.missionIndex].targetAfxId))));
+  return names.length > 0 ? names.join(" / ") : afxIdToTargetFamilyName(10000);
 }
 
 function prepReasonLabel(reason: string): string {
@@ -5867,27 +5955,18 @@ export default function MissionCraftPlannerPage() {
   const sleepWake = sleepWindow?.wakeMinutes ?? null;
   // The plan on the clock: launches only while the player is up, and a dubcap
   // at its expected start. Without either, the timelines below draw as before.
+  const solvedFinishByMs = lastSolveRequest?.finishByMs ?? null;
   const planClock = useMemo((): PlanClock | null => {
-    if (!response || planClockStartMs == null || (sleepBed == null && dubcapAnchorMs == null)) {
+    if (!response || planClockStartMs == null) {
       return null;
     }
-    const plan = response.plan;
-    const parts = plan.dubcap
-      ? dubcapClockParts(plan, dubcapAnchorMs != null ? (dubcapAnchorMs - planClockStartMs) / 1000 : null)
-      : virtueTankViewBase
-        ? virtueClockParts(plan, virtueTankViewBase)
-        : mainFarmClockParts(plan);
-    if (!parts) {
-      return null;
-    }
-    const input: ClockScheduleInput = {
-      ...parts.input,
+    return buildPlanClock(response.plan, virtueTankViewBase, {
       startMs: planClockStartMs,
       sleep: sleepBed != null && sleepWake != null ? { bedMinutes: sleepBed, wakeMinutes: sleepWake } : null,
-      awakeForSeconds: AWAKE_AT_START_SECONDS,
-    };
-    return { ...parts, input, schedule: scheduleAroundSleep(input) };
-  }, [response, planClockStartMs, sleepBed, sleepWake, dubcapAnchorMs, virtueTankViewBase]);
+      dubcapAnchorMs,
+      finishByMs: solvedFinishByMs,
+    });
+  }, [response, planClockStartMs, sleepBed, sleepWake, dubcapAnchorMs, virtueTankViewBase, solvedFinishByMs]);
   const virtueTankView = useMemo(() => {
     if (!virtueTankViewBase || !planClock || !response) {
       return virtueTankViewBase;
@@ -5910,7 +5989,7 @@ export default function MissionCraftPlannerPage() {
       return;
     }
     const timer = window.setTimeout(() => {
-      const result = bestStartTime(planClock.input);
+      const result = bestStartTime(planClock.input, { current: planClock.schedule });
       if (result) {
         setBestStart({ input: planClock.input, ...result });
       }
@@ -6269,84 +6348,19 @@ export default function MissionCraftPlannerPage() {
     () => (response ? rankRelevantYields(response.plan, profileSnapshot?.inventory ?? null) : new Map<number, RankedYield[]>()),
     [response, profileSnapshot]
   );
-  const missionPrepTargetOverrideByIndex = useMemo(() => {
-    const overrides = new Map<number, string>();
+  // Rows whose launches (some or all) level up or unlock a ship: a note under
+  // the target they fly.
+  const missionLevelingNoteByIndex = useMemo(() => {
+    const notes = new Map<number, string>();
     if (!response) {
-      return overrides;
+      return notes;
     }
-
-    type PrepReasonBucket = {
-      reason: string;
-      remainingLaunches: number;
-    };
-
-    const prepBucketsByMissionShape = new Map<string, PrepReasonBucket[]>();
-    for (const prep of response.plan.progression.prepLaunches) {
-      const launches = Math.max(0, Math.round(prep.launches));
-      if (launches <= 0) {
-        continue;
-      }
-      const key = `${prep.ship}|${prep.durationType}`;
-      const buckets = prepBucketsByMissionShape.get(key) || [];
-      buckets.push({
-        reason: prep.reason,
-        remainingLaunches: launches,
-      });
-      prepBucketsByMissionShape.set(key, buckets);
+    for (const [missionIndex, { launches, reasons }] of allocatePrepLaunches(response.plan).byMission) {
+      const missionLaunches = Math.max(0, Math.round(response.plan.missions[missionIndex].launches));
+      const label = reasons.size === 1 ? prepReasonLabel(Array.from(reasons)[0]) : "Ship leveling";
+      notes.set(missionIndex, launches >= missionLaunches ? label : `${launches.toLocaleString()} for ${label}`);
     }
-
-    response.plan.missions.forEach((mission, missionIndex) => {
-      if (mission.inAir || mission.dubcap) return;
-      const missionKey = `${mission.ship}|${mission.durationType}`;
-      const buckets = prepBucketsByMissionShape.get(missionKey);
-      if (!buckets || buckets.length === 0) {
-        return;
-      }
-      const missionLaunches = Math.max(0, Math.round(mission.launches));
-      if (missionLaunches <= 0) {
-        return;
-      }
-
-      let prepAssigned = 0;
-      let remainingToAssign = missionLaunches;
-      const reasons = new Set<string>();
-      for (const bucket of buckets) {
-        if (remainingToAssign <= 0) {
-          break;
-        }
-        if (bucket.remainingLaunches <= 0) {
-          continue;
-        }
-        const taken = Math.min(remainingToAssign, bucket.remainingLaunches);
-        if (taken <= 0) {
-          continue;
-        }
-        bucket.remainingLaunches -= taken;
-        remainingToAssign -= taken;
-        prepAssigned += taken;
-        reasons.add(bucket.reason);
-      }
-
-      if (prepAssigned <= 0) {
-        return;
-      }
-      const reasonList = Array.from(reasons);
-      if (prepAssigned >= missionLaunches && reasonList.length === 1) {
-        overrides.set(missionIndex, prepReasonLabel(reasonList[0]));
-        return;
-      }
-      if (prepAssigned >= missionLaunches && reasonList.length > 1) {
-        overrides.set(missionIndex, "Prep progression");
-        return;
-      }
-      if (reasonList.length === 1) {
-        overrides.set(missionIndex, `${prepReasonLabel(reasonList[0])} + target`);
-        return;
-      }
-      overrides.set(missionIndex, "Prep progression + target");
-    });
-
-    return overrides;
+    return notes;
   }, [response]);
   useEffect(() => {
     if (!loading || planningStartedAtMs == null) {
@@ -6880,6 +6894,8 @@ export default function MissionCraftPlannerPage() {
     ...(effectiveStartMode === "dubcap" && activeFinishByMs != null && dubcapStartMs != null && !knownLiveDubcap
       ? { dubcapStartMs }
       : {}),
+    // Sleep only changes the solve through a finish time (the plan has to fit it around the nights).
+    ...(activeFinishByMs != null && sleepWindow ? { sleepWindow } : {}),
     // Left undefined in main mode so JSON.stringify drops them and main-farm
     // requests compare the same as before.
     virtueShiftCap: inventorySource === "virtue" ? virtueShiftCap : undefined,
@@ -7010,6 +7026,30 @@ export default function MissionCraftPlannerPage() {
             : snapshotRequest.dubcapStartMs != null && !profile.liveDubcap
               ? Math.max(solveNowMs, snapshotRequest.dubcapStartMs)
               : solveNowMs;
+        // With sleep hours or a dubcap pinned to its start, the finish time holds to the plan as it
+        // will be flown: the same clock schedule the timeline draws.
+        const clockAnchorMs = snapshotRequest.dubcapStartMs != null && !profile.liveDubcap ? snapshotRequest.dubcapStartMs : null;
+        const clockSleep = snapshotRequest.sleepWindow ?? null;
+        const finishByMs = snapshotRequest.finishByMs;
+        const flownFinishOf =
+          finishByMs != null && (clockSleep || clockAnchorMs != null)
+            ? (plan: PlannerResult): { seconds: number; lateLaunches: number } => {
+                const clockStartMs = Math.max(Date.now(), snapshotRequest.startAtMs ?? 0);
+                const clock = buildPlanClock(plan, buildVirtueTankPlanView(plan, profile.plannedVirtueTank ?? profile.virtueTank), {
+                  startMs: clockStartMs,
+                  sleep: clockSleep,
+                  dubcapAnchorMs: clockAnchorMs,
+                  finishByMs,
+                });
+                if (!clock) {
+                  return { seconds: plan.schedule.totalSeconds, lateLaunches: 0 };
+                }
+                return {
+                  seconds: (clockStartMs + clock.schedule.makespanSeconds * 1000 - finishFromMs) / 1000,
+                  lateLaunches: clock.schedule.sends.filter((send) => clockStartMs + send.endSeconds * 1000 > finishByMs + 1000).length,
+                };
+              }
+            : undefined;
         const result = await planForTarget(
           solveProfile as Parameters<typeof planForTarget>[0],
           primaryTarget.targetItemId,
@@ -7036,6 +7076,10 @@ export default function MissionCraftPlannerPage() {
             onlyLockedLaunches: snapshotRequest.onlyLockedLaunches,
             finishWithinSeconds:
               snapshotRequest.finishByMs != null ? Math.max(0, (snapshotRequest.finishByMs - finishFromMs) / 1000) : undefined,
+            flownFinishOf,
+            ...(finishByMs != null && clockSleep
+              ? { sleepClock: { startMs: finishFromMs, sleep: clockSleep, awakeForSeconds: AWAKE_AT_START_SECONDS } }
+              : {}),
             selectedConsumptionItemIds,
             solverFn: highsRef.current.solve,
             lootData: lootDataRef.current!,
@@ -7278,6 +7322,8 @@ export default function MissionCraftPlannerPage() {
         ...(lastSolveRequest.startAtMs != null ? { startAtMs: lastSolveRequest.startAtMs } : {}),
         ...(lastSolveRequest.dubcapStartMs != null ? { dubcapStartMs: lastSolveRequest.dubcapStartMs } : {}),
         ...(planStartDelaySeconds > 0 ? { startDelaySeconds: planStartDelaySeconds } : {}),
+        // The sleep hours the plan was fit to, else the ones the timeline uses (to replay its send order).
+        ...(lastSolveRequest.sleepWindow ?? sleepWindow ? { sleepWindow: lastSolveRequest.sleepWindow ?? sleepWindow! } : {}),
         virtueShiftCap: lastSolveRequest.virtueShiftCap,
         virtueStartTank: lastSolveRequest.virtueStartTank,
       },
@@ -8166,7 +8212,8 @@ export default function MissionCraftPlannerPage() {
                   <HelpTip label="Finish by">
                     The plan only makes launches that are back by this time, counting from when you build it, with
                     ships already in the air holding their slots until they land. Goals that don&apos;t fit are left
-                    short, as far along as the time gets them.
+                    short, as far along as the time gets them. With Avoid sends while I sleep on, that&apos;s with the
+                    nights&apos; waits counted.
                   </HelpTip>
                 </div>
                 {finishByOn && (
@@ -8236,8 +8283,9 @@ export default function MissionCraftPlannerPage() {
                   </label>
                   <HelpTip label="Avoid sends while I sleep">
                     Puts the plan on your clock. A slot that frees up while you&apos;re asleep waits for the morning, and
-                    where the plan leaves the order open, launches go in the order that brings ships back while you&apos;re
-                    up. The launches themselves stay the same. Saved for every plan.
+                    where the plan leaves the order open, launches go in the order that gets everything back soonest
+                    with the least time sitting idle overnight. The launches themselves stay the same, except with
+                    Finish by: then the plan fits the finish time around your nights. Saved for every plan.
                   </HelpTip>
                 </div>
                 {sleepPrefs.on && (
@@ -9034,7 +9082,7 @@ export default function MissionCraftPlannerPage() {
                   <VirtueTankMissionRows
                     view={virtueTankView}
                     plan={response.plan}
-                    targetOverrideByIndex={missionPrepTargetOverrideByIndex}
+                    levelingNoteByIndex={missionLevelingNoteByIndex}
                     inventory={profileSnapshot?.inventory ?? null}
                     progress={planProgressResult}
                   />
@@ -9064,7 +9112,7 @@ export default function MissionCraftPlannerPage() {
                         renderMissionTableRow(
                           mission,
                           missionIndex,
-                          mission.inAir ? null : missionPrepTargetOverrideByIndex.get(missionIndex) || null,
+                          mission.inAir ? null : missionLevelingNoteByIndex.get(missionIndex) || null,
                           {
                             key: `${missionIndex}:${mission.ship}:${mission.durationType}:${mission.missionId}:${mission.targetAfxId}`,
                             yields: relevantYieldsByMission.get(missionIndex),

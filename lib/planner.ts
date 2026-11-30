@@ -1,5 +1,6 @@
 import type { LootJson, MissionLevelLootStore, MissionTargetLootStore } from "./loot-data";
 import type { HighsSolveResult } from "./highs";
+import { sleepDeadlineCounter, type SleepClock, type SleepDeadlineCounter } from "./sleep-schedule";
 import artifactConsumptionData from "../data/artifact-consumption.json";
 import missionYieldIndexData from "../data/mission-yield-index.json";
 import {
@@ -337,6 +338,23 @@ export type PlannerOptions = {
    * plan gets the goals as far as that time allows.
    */
   finishWithinSeconds?: number;
+  /**
+   * The plan as the player will fly it (sends only while they're up, a dubcap
+   * at its expected start): when it's all back, in the seconds
+   * finishWithinSeconds counts, and how many of its launches land after the
+   * finish time. The finish time holds to this instead of the plan's own
+   * schedule, and a re-plan drops that many launches.
+   */
+  flownFinishOf?: (plan: PlannerResult) => { seconds: number; lateLaunches: number };
+  /** At most this many new launches (no-yield prep and the partly fueled ship aside). */
+  maxLaunches?: number;
+  /**
+   * The player's sleep hours, with t=0 at finishWithinSeconds' "now": sends
+   * go only while they're up, so the finish time's rows count each slot's
+   * launches around the nights. Not for a dubcap, whose launches can go at
+   * night.
+   */
+  sleepClock?: SleepClock;
   selectedConsumptionItemIds?: string[];
   maxSolveMs?: number;
   disableMissionYieldIndex?: boolean;
@@ -1575,10 +1593,17 @@ function actionAllowedByMissionYieldIndex(action: MissionAction, filter: Mission
   );
 }
 
+/**
+ * `keepOptionKeys` options keep every action. Leveling and unlock launches
+ * fly whatever their option offers, so the index's ranking against every
+ * other ship doesn't apply to them; dropping their untargeted action would
+ * make them fly a target that doesn't speed the plan.
+ */
 function filterMissionActionsWithYieldIndex(
   actions: MissionAction[],
   relevantItems: Set<string>,
-  filter?: MissionActionFilter | null
+  filter?: MissionActionFilter | null,
+  keepOptionKeys?: Set<string>
 ): { actions: MissionAction[]; indexFilteredCount: number; coverageRepairCount: number } {
   if (!filter || actions.length === 0) {
     return {
@@ -1590,7 +1615,7 @@ function filterMissionActionsWithYieldIndex(
 
   const selectedByKey = new Map<string, MissionAction>();
   for (const action of actions) {
-    if (actionAllowedByMissionYieldIndex(action, filter)) {
+    if (keepOptionKeys?.has(action.optionKey) || actionAllowedByMissionYieldIndex(action, filter)) {
       selectedByKey.set(action.key, action);
     }
   }
@@ -1921,6 +1946,8 @@ type PlanBudgetSolveOptions = {
   /** The locked launches are the only ones (LockedLaunchSolveOptions.exact). */
   onlyLocked?: boolean;
   deadline?: PlanDeadlineSolveOptions;
+  /** PlannerOptions.maxLaunches. */
+  maxLaunches?: number;
 };
 
 type PlanDeadlineSolveOptions = {
@@ -1930,21 +1957,38 @@ type PlanDeadlineSolveOptions = {
   laneStartSeconds: number[];
   /** Launches with no mission variable that still hold slots: no-yield prep, the partly fueled ship. */
   fixedLaunches: Array<{ durationSeconds: number; launches: number }>;
+  /**
+   * The player's nights, when sends go only while they're up: each slot's
+   * launches are counted around them, else by room / length.
+   */
+  sleep?: SleepDeadlineCounter;
 };
 
 /** Solve time limit for each stage of a plan with a budget, which otherwise has none on the main farm. */
 const BUDGET_PLAN_SOLVE_TIME_LIMIT_SECONDS = 60;
 /** Re-plans with a tighter finish time when a plan's schedule runs past the one asked for. */
-const FINISH_TIME_MAX_RETRIES = 3;
+const FINISH_TIME_MAX_RETRIES = 4;
+
+/** Nights start at least this far apart (a day that loses an hour to daylight saving). */
+const SHORTEST_DAY_SECONDS = 23 * 3600;
 
 /**
  * Rows that keep a plan within a finish time on three mission slots, each
  * free once its in-air ship lands: the slot time fits, and for each launch
- * length, no more launches at least that long than the slots have room for.
- * Both are necessary for any schedule; the planner checks the real one after.
+ * length, no more launches at least that long than the slots have room for
+ * (around the player's nights, with `sleep`). Both are necessary for any
+ * schedule; the planner checks the real one after.
+ *
+ * With nights, a slot is busy overnight only while the launch sent before bed
+ * is out, so the slot time is the time awake plus what those launches cover:
+ * a night is covered at most as deep as its launch is long, and a launch is
+ * out at bedtime on at most floor(length / SHORTEST_DAY_SECONDS) + 1 nights.
+ * For each depth into the nights, `dlc_i` counts the nights covered that
+ * deep, at most the nights that long and the launches that long.
  */
 function deadlineRows(deadline: PlanDeadlineSolveOptions, actions: MissionAction[], missionVars: string[]): string[] {
-  const room = [0, 1, 2].map((lane) => Math.max(0, deadline.seconds - Math.max(0, deadline.laneStartSeconds[lane] || 0)));
+  const laneStarts = [0, 1, 2].map((lane) => Math.max(0, deadline.laneStartSeconds[lane] || 0));
+  const room = laneStarts.map((start) => Math.max(0, deadline.seconds - start));
   const fixed = deadline.fixedLaunches.filter((entry) => entry.launches > 0 && entry.durationSeconds > 0);
   const fixedSlot = fixed.reduce((sum, entry) => sum + Math.round(entry.launches) * entry.durationSeconds, 0);
   const rows: string[] = [];
@@ -1952,13 +1996,58 @@ function deadlineRows(deadline: PlanDeadlineSolveOptions, actions: MissionAction
     return rows;
   }
   const slotTerms = actions.map((action, index) => ({ coefficient: action.durationSeconds, variable: missionVars[index] }));
-  rows.push(`  dl_s: ${formatLinearExpression(slotTerms)} <= ${formatLpNumber(Math.max(0, Math.floor(room.reduce((a, b) => a + b, 0) - fixedSlot)))}`);
+  const lanes = deadline.sleep ? laneStarts.map((start) => deadline.sleep!.nightsFor(start, deadline.seconds)) : [];
+  const nights = lanes.flatMap((lane) => lane.nightSeconds);
+  if (nights.length > 0) {
+    const nightsOut = (seconds: number) => Math.floor(seconds / SHORTEST_DAY_SECONDS) + 1;
+    const awakeRoom =
+      lanes.reduce((sum, lane) => sum + Math.max(0, deadline.seconds - lane.firstSendSeconds), 0) -
+      nights.reduce((sum, seconds) => sum + seconds, 0);
+    const longest = Math.max(...nights);
+    const depths = Array.from(
+      new Set([...actions.map((action) => action.durationSeconds), ...fixed.map((entry) => entry.durationSeconds), ...nights])
+    )
+      .filter((seconds) => seconds > 0 && seconds < longest)
+      .sort((a, b) => a - b);
+    depths.push(longest);
+    let covered = 0;
+    const coverTerms: Array<{ coefficient: number; variable: string }> = [];
+    depths.forEach((depth, index) => {
+      const width = depth - (index > 0 ? depths[index - 1] : 0);
+      const nightsThatLong = nights.filter((seconds) => seconds >= depth - 1e-6).length;
+      const fixedOut = fixed.reduce(
+        (sum, entry) => sum + (entry.durationSeconds >= depth - 1e-6 ? Math.round(entry.launches) * nightsOut(entry.durationSeconds) : 0),
+        0
+      );
+      const launchTerms = actions.flatMap((action, actionIndex) =>
+        action.durationSeconds >= depth - 1e-6 ? [{ coefficient: -nightsOut(action.durationSeconds), variable: missionVars[actionIndex] }] : []
+      );
+      if (width <= 0 || nightsThatLong === 0) {
+        return;
+      }
+      if (launchTerms.length === 0 || fixedOut >= nightsThatLong) {
+        covered += width * Math.min(nightsThatLong, fixedOut);
+        return;
+      }
+      const variable = `dlc_${index}`;
+      rows.push(`  dl_c_${index}: ${formatLinearExpression([{ coefficient: 1, variable }, ...launchTerms])} <= ${formatLpNumber(fixedOut)}`);
+      rows.push(`  dl_cn_${index}: ${variable} <= ${formatLpNumber(nightsThatLong)}`);
+      coverTerms.push({ coefficient: -width, variable });
+    });
+    rows.push(
+      `  dl_s: ${formatLinearExpression([...slotTerms, ...coverTerms])} <= ${formatLpNumber(Math.max(0, Math.floor(awakeRoom + covered - fixedSlot)))}`
+    );
+  } else {
+    rows.push(`  dl_s: ${formatLinearExpression(slotTerms)} <= ${formatLpNumber(Math.max(0, Math.floor(room.reduce((a, b) => a + b, 0) - fixedSlot)))}`);
+  }
   const durations = Array.from(new Set(actions.map((action) => action.durationSeconds).filter((seconds) => seconds > 0))).sort((a, b) => a - b);
   durations.forEach((durationSeconds, index) => {
     const terms = actions.flatMap((action, actionIndex) =>
       action.durationSeconds >= durationSeconds ? [{ coefficient: 1, variable: missionVars[actionIndex] }] : []
     );
-    const slots = room.reduce((sum, seconds) => sum + Math.floor(seconds / durationSeconds + SCORE_EPS), 0);
+    const slots = deadline.sleep
+      ? laneStarts.reduce((sum, start) => sum + deadline.sleep!.slotsFor(start, durationSeconds, deadline.seconds), 0)
+      : room.reduce((sum, seconds) => sum + Math.floor(seconds / durationSeconds + SCORE_EPS), 0);
     const fixedLong = fixed.reduce((sum, entry) => sum + (entry.durationSeconds >= durationSeconds ? Math.round(entry.launches) : 0), 0);
     // Rows that every plan meets anyway only slow the solve.
     if (slots - fixedLong < 100_000) {
@@ -2396,6 +2485,12 @@ type VirtueTankSolveOptions = {
   }>;
   /** Maximize goal completion, then minimize time/effort; ingredient balances remain hard. */
   softDemand?: boolean;
+  /**
+   * "ideal" only: hold the first fill to 100% less a percent per egg but the
+   * last in the route, the most its limit sliders can round it up (packing's
+   * refillFootprint), so a plan on the first tank alone always packs.
+   */
+  idealFillRoundingRoom?: boolean;
   /**
    * Proven least shifts for this candidate (from its screening solve). The
    * fewest-shifts search passes it so the bound starts there and the solve
@@ -2968,6 +3063,10 @@ async function solveUnifiedCraftMissionPlan(options: {
     lines.push(...rows);
     lockedConstraintCount += rows.length;
   }
+  if (budget?.maxLaunches !== undefined && missionVars.length > 0) {
+    lines.push(`  dl_n: ${missionVars.join(" + ")} <= ${formatLpNumber(Math.max(0, Math.floor(budget.maxLaunches)))}`);
+    lockedConstraintCount += 1;
+  }
   (lockedLaunches?.onlyShipDurations ?? []).forEach((shape, shapeIndex) => {
     const indexes = actions.flatMap((action, index) => (`${action.ship}|${action.durationType}` === shape ? [index] : []));
     const cap = lockedGroups
@@ -3221,7 +3320,10 @@ async function solveUnifiedCraftMissionPlan(options: {
       }
     }
     if (idealFillVars.length > 0) {
-      lines.push(`  vt_0: ${formatLinearExpression(idealFillVars.map((variable) => ({ coefficient: 1, variable })))} <= 100`);
+      // The fill is set with the limit sliders: whole percents, except the last egg in the route,
+      // which tops the tank off. Unrounded, a fill to the brim can pack into one more loop.
+      const fillPct = 100 - (tank.idealFillRoundingRoom ? idealFillVars.length - 1 : 0);
+      lines.push(`  vt_0: ${formatLinearExpression(idealFillVars.map((variable) => ({ coefficient: 1, variable })))} <= ${formatLpNumber(fillPct)}`);
       tankConstraintCount += 1;
     }
     for (const loop of individualLoops) {
@@ -3835,6 +3937,10 @@ function profileProgressionCacheKey(
   ].join("::");
 }
 
+function missionActionKeepKey(keepOptionKeys?: Set<string>): string {
+  return keepOptionKeys ? Array.from(keepOptionKeys).sort().join(",") : "";
+}
+
 function getLootObjectId(lootData: LootJson): number {
   const existing = lootObjectIds.get(lootData);
   if (existing !== undefined) {
@@ -3852,6 +3958,7 @@ function missionActionsCacheKey(options: {
   missionDropRarities: ShinyRaritySelection;
   lootData: LootJson;
   actionFilter?: MissionActionFilter | null;
+  keepOptionKeys?: Set<string>;
 }): string {
   return [
     `opts:${missionOptionsFingerprint(options.missionOptions)}`,
@@ -3859,6 +3966,7 @@ function missionActionsCacheKey(options: {
     `rar:${missionDropRarityCacheKey(options.missionDropRarities)}`,
     `loot:${getLootObjectId(options.lootData)}`,
     `filter:${options.actionFilter?.key || "none"}`,
+    `keep:${options.actionFilter ? missionActionKeepKey(options.keepOptionKeys) : ""}`,
   ].join("::");
 }
 
@@ -3869,6 +3977,8 @@ async function getMissionActionsForOptionsCached(options: {
   lootData: LootJson;
   missionDropRarities: ShinyRaritySelection;
   actionFilter?: MissionActionFilter | null;
+  /** Options the yield index keeps every action of. */
+  keepOptionKeys?: Set<string>;
 }): Promise<MissionActionCacheEntry> {
   const cacheKey = missionActionsCacheKey({
     missionOptions: options.missionOptions,
@@ -3876,6 +3986,7 @@ async function getMissionActionsForOptionsCached(options: {
     missionDropRarities: options.missionDropRarities,
     lootData: options.lootData,
     actionFilter: options.actionFilter,
+    keepOptionKeys: options.keepOptionKeys,
   });
   const cached = missionActionsCache.get(cacheKey);
   if (cached) {
@@ -3890,7 +4001,8 @@ async function getMissionActionsForOptionsCached(options: {
   const filtered = filterMissionActionsWithYieldIndex(
     builtRaw,
     options.relevantItems,
-    options.actionFilter
+    options.actionFilter,
+    options.keepOptionKeys
   );
   const created: MissionActionCacheEntry = {
     actions: filtered.actions,
@@ -6880,8 +6992,11 @@ export async function planForTarget(
         }
       : profile;
 
-  const planWithin = async (finishWithinSeconds: number | undefined): Promise<PlannerResult> => {
-    const options = finishWithinSeconds === undefined ? plannerOptions : { ...plannerOptions, finishWithinSeconds };
+  const planWithin = async (finishWithinSeconds: number | undefined, maxLaunches?: number): Promise<PlannerResult> => {
+    const options =
+      finishWithinSeconds === undefined
+        ? plannerOptions
+        : { ...plannerOptions, finishWithinSeconds, ...(maxLaunches !== undefined ? { maxLaunches } : {}) };
     const planned = virtueTank
       ? await planVirtueTankLaunches(planningProfile, targetItemId, quantity, priorityTimeRaw, options, virtueTank, inAirLanes, fueling?.launch)
       : await planForNewLaunches(planningProfile, targetItemId, quantity, priorityTimeRaw, options, undefined, inAirLanes);
@@ -6891,37 +7006,84 @@ export async function planForTarget(
     plannerOptions.finishWithinSeconds !== undefined && Number.isFinite(plannerOptions.finishWithinSeconds)
       ? Math.max(0, Math.round(plannerOptions.finishWithinSeconds))
       : undefined;
+  // How long a plan takes, and how many launches land late: as the player will fly it when the page
+  // says, else by its own schedule (whose overrun the solve's time shortens).
+  const flownOf = (plan: PlannerResult): { seconds: number; late: number } => {
+    if (plannerOptions.flownFinishOf) {
+      try {
+        const flown = plannerOptions.flownFinishOf(plan);
+        if (Number.isFinite(flown.seconds)) {
+          return { seconds: flown.seconds, late: Number.isFinite(flown.lateLaunches) ? Math.max(0, Math.round(flown.lateLaunches)) : 0 };
+        }
+      } catch {
+        // Fall back to the plan's schedule.
+      }
+    }
+    return { seconds: plan.schedule.totalSeconds, late: 0 };
+  };
+  const newLaunches = (plan: PlannerResult) =>
+    plan.missions.reduce((sum, row) => sum + (row.inAir ? 0 : Math.max(0, row.launches)), 0);
   let scheduled = await planWithin(finishWithin);
+  let flown = finishWithin !== undefined ? flownOf(scheduled) : { seconds: scheduled.schedule.totalSeconds, late: 0 };
   // The solve keeps a plan within the finish time by bounds every schedule
-  // has to meet, so the schedule can still run over: re-plan with the time
-  // shortened by the overrun until it fits, or keep the plan closest to it.
+  // has to meet, so the schedule can still run over (and the player's nights
+  // add waits the solve only bounds): re-plan until it fits, or keep the plan
+  // closest to it:
+  // - Drop the launches that land late. When the slots fit whole launches of
+  //   a few lengths, the time comes in steps (the nights add more), and a
+  //   shorter time can change nothing or cut too much.
+  // - When a plan with fewer launches still runs over by its own schedule,
+  //   the solve found a mix that packs no better (longer launches in place
+  //   of short ones): shorten the time by the overrun, and by twice the last
+  //   cut after one that didn't change the plan enough.
+  // - Without a late count, shorten the time by the overrun.
   let overFinishTime = false;
   if (finishWithin !== undefined) {
     let solveSeconds = finishWithin;
+    let maxLaunches: number | undefined;
+    let lastCut = 0;
     let closest = scheduled;
+    let closestFlown = flown;
     // Ships already in the air that land after the finish time put it out of reach.
     const reachable = inFlight.secondsRemaining <= finishWithin;
-    for (let retry = 0; reachable && retry < FINISH_TIME_MAX_RETRIES && scheduled.schedule.totalSeconds > finishWithin; retry += 1) {
-      solveSeconds -= scheduled.schedule.totalSeconds - finishWithin;
-      if (solveSeconds <= 0) {
-        break;
+    for (let retry = 0; reachable && retry < FINISH_TIME_MAX_RETRIES && flown.seconds > finishWithin; retry += 1) {
+      const launches = newLaunches(scheduled);
+      const ownOverrun = scheduled.schedule.totalSeconds - finishWithin;
+      let message: string;
+      if (flown.late > 0 && launches > 0 && (maxLaunches === undefined || ownOverrun <= 0)) {
+        // Each re-plan has fewer launches, whatever the nights do to the time.
+        maxLaunches = Math.max(0, launches - flown.late);
+        message = `${flown.late === 1 ? "A launch lands" : `${flown.late} launches land`} after the finish time; re-planning with ${maxLaunches === 1 ? "1 launch" : `${maxLaunches.toLocaleString()} launches`} at most…`;
+      } else if (ownOverrun > 0) {
+        lastCut = Math.max(ownOverrun, 2 * lastCut);
+        solveSeconds -= lastCut;
+        if (solveSeconds <= 0) {
+          break;
+        }
+        message = `The plan's launches don't pack into the finish time; re-planning to finish ${missionDurationLabel(finishWithin - solveSeconds)} sooner…`;
+      } else {
+        // Shorten from the plan's own length: it can run over while well inside the time it got.
+        solveSeconds = Math.min(solveSeconds, scheduled.schedule.totalSeconds) - (flown.seconds - finishWithin);
+        if (solveSeconds <= 0) {
+          break;
+        }
+        message = `The plan runs past the finish time; re-planning to finish ${missionDurationLabel(finishWithin - solveSeconds)} sooner…`;
       }
       try {
-        plannerOptions.onProgress?.({
-          phase: "refinement",
-          message: `The plan runs past the finish time; re-planning to finish ${missionDurationLabel(finishWithin - solveSeconds)} sooner…`,
-          elapsedMs: 0,
-        });
+        plannerOptions.onProgress?.({ phase: "refinement", message, elapsedMs: 0 });
       } catch {
         // Ignore progress callback errors.
       }
-      scheduled = await planWithin(solveSeconds);
-      if (scheduled.schedule.totalSeconds < closest.schedule.totalSeconds) {
+      scheduled = await planWithin(solveSeconds, maxLaunches);
+      flown = flownOf(scheduled);
+      if (flown.seconds < closestFlown.seconds) {
         closest = scheduled;
+        closestFlown = flown;
       }
     }
-    if (scheduled.schedule.totalSeconds > finishWithin) {
+    if (flown.seconds > finishWithin) {
       scheduled = closest;
+      flown = closestFlown;
       overFinishTime = true;
     }
   }
@@ -6932,7 +7094,7 @@ export async function planForTarget(
       ...(finishWithin !== undefined ? { finishWithinSeconds: finishWithin } : {}),
       ...(overFinishTime ? { overFinishTime: true } : {}),
     };
-    scheduled.notes = [...budgetNotes(scheduled, onlyLocked, finishWithin, overFinishTime), ...scheduled.notes];
+    scheduled.notes = [...budgetNotes(scheduled, onlyLocked, finishWithin, overFinishTime, flown.seconds), ...scheduled.notes];
   }
   if (starShips.notes.length > 0) {
     scheduled.notes = [...starShips.notes, ...scheduled.notes];
@@ -6941,7 +7103,14 @@ export async function planForTarget(
 }
 
 /** What a plan with a budget says about it, ahead of its other notes. */
-function budgetNotes(plan: PlannerResult, onlyLocked: boolean, finishWithin: number | undefined, overFinishTime: boolean): string[] {
+function budgetNotes(
+  plan: PlannerResult,
+  onlyLocked: boolean,
+  finishWithin: number | undefined,
+  overFinishTime: boolean,
+  /** How long the plan takes as the finish time measures it. */
+  planSeconds: number
+): string[] {
   const notes: string[] = [];
   const short = plan.targetBreakdowns.some((goal) => goal.shortfall > 1e-6);
   const limits = [
@@ -6956,7 +7125,7 @@ function budgetNotes(plan: PlannerResult, onlyLocked: boolean, finishWithin: num
   }
   if (overFinishTime) {
     notes.push(
-      `No plan found fits the finish time exactly: this one takes ${missionDurationLabel(plan.schedule.totalSeconds)} of the ${missionDurationLabel(finishWithin!)} allowed${
+      `No plan found fits the finish time exactly: this one takes ${missionDurationLabel(planSeconds)} of the ${missionDurationLabel(finishWithin!)} allowed${
         plan.inFlight.secondsRemaining > finishWithin! ? ", since ships already in the air land after it" : ""
       }.`
     );
@@ -7165,6 +7334,8 @@ type VirtueTankRun = {
   objective: "budget" | "minShift";
   /** Let goals go unmet instead of failing (see VirtueTankSolveOptions.softDemand). */
   softDemand?: boolean;
+  /** See VirtueTankSolveOptions.idealFillRoundingRoom. */
+  idealFillRoundingRoom?: boolean;
   /** Seconds until each mission slot held by an in-air virtue mission frees up. */
   inAirLaneFreeSeconds: number[];
   /** The partly fueled ship, launched first. */
@@ -7265,7 +7436,8 @@ async function planVirtueTankLaunches(
     objective: VirtueTankRun["objective"],
     plannedShiftCap: number,
     solveShiftCap: number | null,
-    softDemand = false
+    softDemand = false,
+    idealFillRoundingRoom = false
   ): Promise<{ plan: PlannedLaunches | null; report: VirtueTankPassReport; error?: unknown }> => {
     const report: VirtueTankPassReport = { inconclusive: false };
     try {
@@ -7279,6 +7451,7 @@ async function planVirtueTankLaunches(
         solveShiftCap,
         objective,
         softDemand,
+        idealFillRoundingRoom,
         inAirLaneFreeSeconds,
         fuelingLaunch,
         startedAtMs,
@@ -7321,8 +7494,13 @@ async function planVirtueTankLaunches(
   // loops are capped at `solveShiftCap` (the cap itself unless the caller
   // knows the solve counts higher); when packing overshoots, the plan is
   // re-solved with fewer refuel loops.
-  const planWithinCap = async (cap: number, solveShiftCap = cap, softDemand = false): Promise<CapAttempt> => {
-    const first = await runPass("budget", cap, solveShiftCap, softDemand);
+  const planWithinCap = async (
+    cap: number,
+    solveShiftCap = cap,
+    softDemand = false,
+    idealFillRoundingRoom = false
+  ): Promise<CapAttempt> => {
+    const first = await runPass("budget", cap, solveShiftCap, softDemand, idealFillRoundingRoom);
     if (!first.plan) {
       return { plan: null, fits: false, inconclusive: first.report.inconclusive, error: first.error };
     }
@@ -7338,7 +7516,7 @@ async function planVirtueTankLaunches(
         break;
       }
       reportProgress("refinement", "Packing needs more shifts than the solve counted; re-solving with fewer refuel loops…");
-      const next = await runPass("budget", cap, nextSolveShiftCap, softDemand);
+      const next = await runPass("budget", cap, nextSolveShiftCap, softDemand, idealFillRoundingRoom);
       if (!next.plan) {
         break;
       }
@@ -7365,9 +7543,14 @@ async function planVirtueTankLaunches(
     // Packing is authoritative. Even if its approximation of the solve's
     // loops overshoots on retries, a plan using only the first tank stays
     // within the user's cap, with the remaining goals reported as shortfalls.
-    const firstTank = await planWithinCap(shiftCap, 0, true);
+    // An ideal first fill leaves room for its limit sliders to round up, or
+    // a fill the solve packs to the brim can overflow into a loop (and at a
+    // cap of 0 this would be the same solve again).
+    const firstTank = await planWithinCap(shiftCap, 0, true, startMode === "ideal");
     if (firstTank.fits && firstTank.plan) {
-      firstTank.plan.notes.push("Refuel packing could not fit the selected cap; this partial plan uses only the initial tank.");
+      if (shiftCap > 0) {
+        firstTank.plan.notes.push("Refuel packing could not fit the selected cap; this partial plan uses only the initial tank.");
+      }
       return firstTank.plan;
     }
     throw attempt.error ?? firstTank.error ?? new Error("No partial plan could be packed within the selected shift cap.");
@@ -7857,7 +8040,16 @@ async function planForNewLaunches(
     plannerOptions.finishWithinSeconds !== undefined && Number.isFinite(plannerOptions.finishWithinSeconds)
       ? Math.max(0, plannerOptions.finishWithinSeconds)
       : undefined;
+  const maxLaunches =
+    finishWithinSeconds !== undefined && plannerOptions.maxLaunches !== undefined && Number.isFinite(plannerOptions.maxLaunches)
+      ? Math.max(0, Math.floor(plannerOptions.maxLaunches))
+      : undefined;
   const budgeted = onlyLocked || finishWithinSeconds !== undefined;
+  // Sends only while the player is up: the finish time counts each slot's launches around the nights.
+  // A dubcap's launches can go at night, so its plans keep the plain count.
+  const sleepClock = plannerOptions.sleepClock;
+  const deadlineSleep =
+    finishWithinSeconds !== undefined && sleepClock && !plannerOptions.includeDubcap ? sleepDeadlineCounter(sleepClock) : null;
   const lockedSolve: LockedLaunchSolveOptions | undefined = hasLocks
     ? {
         groups: lockedGroups,
@@ -8157,12 +8349,14 @@ async function planForNewLaunches(
     `dubcap:${plannerOptions.includeDubcap ? (profile.liveDubcap ? `live:${Math.round(profile.liveDubcap.secondsRemaining)}:${profile.liveDubcap.multiplier}` : 1) : 0}`,
     `filter:${missionActionFilter?.key || "none"}`,
     `locks:${hasLocks ? `${lockedLaunchGroupsKey(lockedGroups)}:${lockedLaunchesFirst ? 1 : 0}:${lockedSolve!.onlyShipDurations.join(",")}:${onlyLocked ? "only" : "also"}` : "none"}`,
-    `finish:${finishWithinSeconds ?? "none"}`,
+    `finish:${finishWithinSeconds ?? "none"}:${maxLaunches ?? "any"}`,
+    `sleep:${deadlineSleep && sleepClock?.sleep ? `${sleepClock.startMs}:${sleepClock.sleep.bedMinutes}-${sleepClock.sleep.wakeMinutes}:${sleepClock.awakeForSeconds ?? 0}` : "none"}`,
     `tank:${
       tankRun
         ? [
             tankRun.objective,
             tankRun.softDemand ? "soft" : "hard",
+            tankRun.idealFillRoundingRoom ? "roundingRoom" : "brim",
             tankRun.solveShiftCap ?? "open",
             tankRun.startMode,
             tankRun.capacity,
@@ -8408,7 +8602,10 @@ async function planForNewLaunches(
         mergeMissionOptionsByKey(baseOptions, phased.phasedOptions),
         prepOptions
       );
-      const optionsKey = missionOptionsFingerprint(combinedOptions);
+      const prepOptionKeys = new Set(prepRequirements.keys());
+      // The yield index keeps the prep options whole (filterMissionActionsWithYieldIndex),
+      // so the same options with other prep make other actions.
+      const optionsKey = `${missionOptionsFingerprint(combinedOptions)}::keep:${missionActionFilter ? missionActionKeepKey(prepOptionKeys) : ""}`;
       let allActions = actionCache.get(optionsKey);
       if (!allActions) {
         const candidateEntry = await getMissionActionsForOptionsCached({
@@ -8418,6 +8615,7 @@ async function planForNewLaunches(
           lootData,
           missionDropRarities,
           actionFilter: missionActionFilter,
+          keepOptionKeys: prepOptionKeys,
         });
         indexFilteredActionCount += candidateEntry.indexFilteredCount;
         indexCoverageRepairActionCount += candidateEntry.coverageRepairCount;
@@ -8542,7 +8740,9 @@ async function planForNewLaunches(
                       ...input.prepNoYieldOptions.map(({ option, launches }) => ({ durationSeconds: option.durationSeconds, launches })),
                       ...(fuelingLaunch ? [{ durationSeconds: fuelingLaunch.durationSeconds, launches: 1 }] : []),
                     ],
+                    ...(deadlineSleep ? { sleep: deadlineSleep } : {}),
                   },
+                  ...(maxLaunches !== undefined ? { maxLaunches } : {}),
                 }
               : {}),
           }
@@ -8564,6 +8764,7 @@ async function planForNewLaunches(
             shiftCap: tankRun.solveShiftCap,
             objective: tankRun.objective,
             softDemand: tankRun.softDemand,
+            idealFillRoundingRoom: tankRun.idealFillRoundingRoom,
             fixedLaunches: [
               ...input.prepNoYieldOptions.map(({ option, launches }) => ({
                 ship: option.ship,

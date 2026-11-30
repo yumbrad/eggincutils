@@ -56,6 +56,10 @@ const solveInputSnapshotSchema = z.object({
     // A later start: the plan saw ships in the air (and a live dubcap) this much further on.
     startAtMs: z.number().finite().optional(),
     dubcapStartMs: z.number().finite().optional(),
+    // The player's sleep hours, sent with a finish time. The solve counts each slot's launches
+    // around them, here on this machine's clock (set TZ to the player's). The page also re-plans
+    // on the timeline it draws, which this script doesn't.
+    sleepWindow: z.object({ bedMinutes: z.number().finite(), wakeMinutes: z.number().finite() }).optional(),
     startDelaySeconds: z.number().finite().min(0).optional(),
     // Path of Virtue only; unset falls back the same way the planner page does.
     virtueShiftCap: virtueShiftCapSchema,
@@ -892,6 +896,17 @@ async function run(options: CliOptions): Promise<RunDiagnostics> {
       lockedLaunches: loaded.snapshot.request.lockedLaunches,
       onlyLockedLaunches: loaded.snapshot.request.onlyLockedLaunches,
       finishWithinSeconds: loaded.snapshot.request.finishWithinSeconds,
+      ...(loaded.snapshot.request.sleepWindow &&
+      loaded.snapshot.request.finishByMs !== undefined &&
+      loaded.snapshot.request.finishWithinSeconds !== undefined
+        ? {
+            sleepClock: {
+              startMs: loaded.snapshot.request.finishByMs - loaded.snapshot.request.finishWithinSeconds * 1000,
+              sleep: loaded.snapshot.request.sleepWindow,
+              awakeForSeconds: 30 * 60,
+            },
+          }
+        : {}),
       targetCraftedOnly: loaded.snapshot.request.targetCraftedOnly,
       onProgress: (event) => {
         progressEvents.push(event);

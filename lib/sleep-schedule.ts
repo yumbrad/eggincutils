@@ -113,11 +113,15 @@ class SleepCalendar {
     this.horizon = horizon;
   }
 
-  /** `t` when awake then, otherwise when the player gets up. */
-  awake(t: number): number {
+  private reach(t: number): void {
     if (t >= this.horizon - 2 * 24 * 3600) {
       this.extend(t + 30 * 24 * 3600);
     }
+  }
+
+  /** `t` when awake then, otherwise when the player gets up. */
+  awake(t: number): number {
+    this.reach(t);
     let lo = 0;
     let hi = this.from.length - 1;
     let found = -1;
@@ -131,6 +135,19 @@ class SleepCalendar {
       }
     }
     return found >= 0 && t < this.to[found] ? this.to[found] : t;
+  }
+
+  /** How long each night lasts between `from` and `to`, cut to them. */
+  nightsBetween(from: number, to: number): number[] {
+    this.reach(to);
+    const nights: number[] = [];
+    for (let index = 0; index < this.from.length && this.from[index] < to; index += 1) {
+      const seconds = Math.min(this.to[index], to) - Math.max(this.from[index], from);
+      if (seconds > 0) {
+        nights.push(seconds);
+      }
+    }
+    return nights;
   }
 }
 
@@ -195,7 +212,9 @@ export type ClockScheduleInput = {
   fixed?: ClockFixedLaunch[];
   stages: ClockStage[];
   event?: ClockEvent;
-  /** "quick" skips the look-ahead search (scanning start times). */
+  /** The plan's finish time, from t=0: a schedule that keeps to it beats one that saves waiting. */
+  finishBySeconds?: number;
+  /** "quick" skips the look-ahead searches (scanning start times). */
   effort?: "quick" | "full";
 };
 
@@ -270,12 +289,15 @@ type Prepared = {
   counts: number[];
   stages: PreparedStage[];
   chainCount: number;
+  /** Per chain, its kinds by rank. */
+  chainKinds: number[][];
   total: number;
   fixedSends: ClockSend[];
   laneFree: number[];
   lastStart: number;
   maxEnd: number;
   event: { zero: number; open: number; deadline: number; end: number } | null;
+  finishBy: number | null;
 };
 
 type State = {
@@ -293,6 +315,8 @@ type State = {
   alarms: number;
   waitSeconds: number;
   sends: ClockSend[] | null;
+  /** The kind of each send, in send order (recorded with `sends`). */
+  order: number[] | null;
 };
 
 type Choice = {
@@ -410,9 +434,16 @@ function prepare(input: ClockScheduleInput): Prepared {
     total += stageTotal;
   }
 
+  const chainKinds: number[][] = Array.from({ length: chainIds.size }, () => []);
+  kinds.forEach((kind, index) => {
+    if (kind.chain >= 0) chainKinds[kind.chain].push(index);
+  });
+  for (const list of chainKinds) list.sort((a, b) => kinds[a].rank - kinds[b].rank || a - b);
+  const finishBy = Number.isFinite(input.finishBySeconds) ? Number(input.finishBySeconds) : null;
+
   return {
-    calendar, kinds, counts, stages, chainCount: chainIds.size, total,
-    fixedSends, laneFree, lastStart, maxEnd, event,
+    calendar, kinds, counts, stages, chainCount: chainIds.size, chainKinds, total,
+    fixedSends, laneFree, lastStart, maxEnd, event, finishBy,
   };
 }
 
@@ -435,6 +466,7 @@ function initialState(prepared: Prepared, record: boolean): State {
     alarms: prepared.fixedSends.filter((send) => send.alarm).length,
     waitSeconds: prepared.fixedSends.reduce((sum, send) => sum + (send.alarm ? 0 : send.startSeconds - send.readySeconds), 0),
     sends: record ? [] : null,
+    order: record ? [] : null,
   };
 }
 
@@ -445,6 +477,7 @@ function cloneState(state: State): State {
     counts: state.counts.slice(),
     chains: state.chains.slice(),
     sends: null,
+    order: null,
   };
 }
 
@@ -567,6 +600,7 @@ function commit(prepared: Prepared, state: State, lane: number, choice: Choice):
     key: kind.key, lane, readySeconds: choice.ready, startSeconds: choice.start, endSeconds: choice.end,
     alarm: choice.alarm, late: choice.late, event: prepared.stages[state.stage].event, pseudo: false,
   });
+  state.order?.push(choice.kind);
 }
 
 function step(prepared: Prepared, state: State, choose: (choices: Choice[], lane: number) => Choice): void {
@@ -583,10 +617,19 @@ function finishWith(prepared: Prepared, state: State, policy: Policy): State {
   return state;
 }
 
-type Score = [late: number, alarms: number, makespan: number, wait: number];
+type Score = [late: number, alarms: number, overFinishBy: number, collect: number, wait: number, makespan: number];
 
-function score(state: State): Score {
-  return [state.late, state.alarms, Math.max(...state.laneFree, state.maxEnd), state.waitSeconds];
+/**
+ * Fewest event launches missed, then night sends, then time past the finish
+ * time, then when the last ship can be collected (a plan done while the
+ * player sleeps is done when they get up), then the least idle overnight,
+ * then the last return.
+ */
+function score(prepared: Prepared, state: State): Score {
+  const makespan = Math.max(...state.laneFree, state.maxEnd);
+  const collect = prepared.calendar ? prepared.calendar.awake(makespan) : makespan;
+  const over = prepared.finishBy != null ? Math.max(0, makespan - prepared.finishBy) : 0;
+  return [state.late, state.alarms, over, collect, state.waitSeconds, makespan];
 }
 
 function scoreBefore(a: readonly number[], b: readonly number[]): boolean {
@@ -607,7 +650,7 @@ function rollout(prepared: Prepared, base: Policy): State {
     for (const choice of ranked.slice(0, ROLLOUT_CANDIDATES)) {
       const trial = cloneState(state);
       commit(prepared, trial, lane, choice);
-      const trialScore = score(finishWith(prepared, trial, base));
+      const trialScore = score(prepared, finishWith(prepared, trial, base));
       if (!bestScore || scoreBefore(trialScore, bestScore)) {
         best = choice;
         bestScore = trialScore;
@@ -617,6 +660,137 @@ function rollout(prepared: Prepared, base: Policy): State {
   };
   while (state.left > 0) step(prepared, state, choose);
   return state;
+}
+
+/** The kind an order's entry sends: a chain's launches go in rank order, whichever of its kinds the entry names. */
+function decodeKind(prepared: Prepared, state: State, entry: number): number {
+  const chain = prepared.kinds[entry].chain;
+  if (chain < 0) return entry;
+  let lowest = -1;
+  for (const index of prepared.chainKinds[chain]) {
+    if (state.counts[index] <= 0) continue;
+    if (lowest >= 0 && prepared.kinds[index].rank > prepared.kinds[lowest].rank) break;
+    if (lowest < 0 || index === entry) lowest = index;
+    if (index === entry) break;
+  }
+  return lowest >= 0 ? lowest : entry;
+}
+
+/**
+ * Sends `order` from `from` on, each to the slot free first. `prefix` keeps
+ * the state ahead of each position, to replay from there.
+ */
+function replay(prepared: Prepared, state: State, order: readonly number[], from: number, prefix?: State[]): State {
+  for (let position = from; position < order.length; position += 1) {
+    if (prefix) prefix[position] = cloneState(state);
+    while (state.stageLeft <= 0) openNextStage(prepared, state);
+    const lane = earliestLane(state);
+    const base = Math.max(state.laneFree[lane], state.gate);
+    const stage = prepared.stages[state.stage];
+    const kind = stage.ordered ? order[position] : decodeKind(prepared, state, order[position]);
+    commit(prepared, state, lane, evaluate(prepared, state, kind, base, stage));
+  }
+  return state;
+}
+
+/** How far apart (in sends) two launches can be for the local search to swap them. */
+const IMPROVE_WINDOW = 18;
+/** Sends replayed in all by the local search, and how many schedules it starts from. */
+const IMPROVE_WORK_LIMIT = 1.5e5;
+const IMPROVE_STARTS = 3;
+
+/**
+ * Where a schedule's sleep costs it: sends that waited for the morning, went
+ * at night, or landed while the player sleeps (and the two sends before
+ * each, which share the slots then).
+ */
+function hotPositions(prepared: Prepared, order: readonly number[]): number[] {
+  const calendar = prepared.calendar;
+  const sends = replay(prepared, initialState(prepared, true), order, 0).sends ?? [];
+  const hot = new Set<number>();
+  sends.forEach((send, position) => {
+    const waited = send.startSeconds > send.readySeconds + 1e-6;
+    const landsAsleep = calendar ? calendar.awake(send.endSeconds) > send.endSeconds + 1e-6 : false;
+    if (waited || send.alarm || send.late || landsAsleep) {
+      for (let back = Math.max(0, position - 2); back <= position; back += 1) hot.add(back);
+    }
+  });
+  return Array.from(hot).sort((a, b) => a - b);
+}
+
+/**
+ * Local search on a schedule's send order: move one launch earlier or later,
+ * or swap two (within a stage, a window apart at most), and keep any change
+ * that scores better. It looks where sleep costs the schedule first, then
+ * everywhere, until nothing helps or the work runs out. It finds orders a
+ * list policy misses, like a few short launches ahead of a long one so the
+ * long one is out overnight instead of back at 3 AM.
+ */
+function improve(prepared: Prepared, start: State, budget: { work: number }): State {
+  const order = start.order;
+  if (!order || order.length < 2) return start;
+  const segmentEnd = new Array<number>(order.length).fill(-1);
+  let position = 0;
+  for (const stage of prepared.stages) {
+    if (!stage.ordered && stage.kinds.length > 1) {
+      for (let at = position; at < position + stage.total; at += 1) segmentEnd[at] = position + stage.total;
+    }
+    position += stage.total;
+  }
+  if (segmentEnd.every((end) => end < 0)) return start;
+  // Kinds of one chain are one entry: the chain sends them in rank order anyway.
+  const entryOf = (kind: number) => {
+    const chain = prepared.kinds[kind].chain;
+    return chain >= 0 ? -1 - chain : kind;
+  };
+  let current = order.slice();
+  const prefix: State[] = new Array(current.length);
+  let currentScore = score(prepared, replay(prepared, initialState(prepared, false), current, 0, prefix));
+  budget.work -= current.length;
+  const moves = [
+    (trial: number[], i: number, j: number) => trial.splice(i, 0, trial.splice(j, 1)[0]),
+    (trial: number[], i: number, j: number) => trial.splice(j, 0, trial.splice(i, 1)[0]),
+    (trial: number[], i: number, j: number) => ([trial[i], trial[j]] = [trial[j], trial[i]]),
+  ];
+  // The first move at `i` that scores better, kept.
+  const improveAt = (i: number): boolean => {
+    const to = Math.min(segmentEnd[i], i + 1 + IMPROVE_WINDOW);
+    for (let j = i + 1; j < to && budget.work > 0; j += 1) {
+      if (entryOf(current[i]) === entryOf(current[j])) continue;
+      for (const move of moves) {
+        const trial = current.slice();
+        move(trial, i, j);
+        budget.work -= current.length - i;
+        const trialScore = score(prepared, replay(prepared, cloneState(prefix[i]), trial, i));
+        if (scoreBefore(trialScore, currentScore)) {
+          current = trial;
+          currentScore = trialScore;
+          replay(prepared, cloneState(prefix[i]), current, i, prefix);
+          budget.work -= current.length - i;
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+  let everywhere = false;
+  while (budget.work > 0) {
+    const positions = everywhere ? current.map((_, at) => at) : hotPositions(prepared, current);
+    budget.work -= current.length;
+    let improved = false;
+    for (const i of positions) {
+      if (budget.work <= 0) break;
+      if (segmentEnd[i] > i + 1 && improveAt(i)) improved = true;
+    }
+    if (improved) {
+      everywhere = false;
+    } else if (everywhere) {
+      break;
+    } else {
+      everywhere = true;
+    }
+  }
+  return replay(prepared, initialState(prepared, true), current, 0);
 }
 
 function toSchedule(input: ClockScheduleInput, prepared: Prepared, state: State): ClockSchedule {
@@ -660,11 +834,68 @@ function toSchedule(input: ClockScheduleInput, prepared: Prepared, state: State)
 
 /**
  * Time the plan's launches around the player's sleep. Without a sleep window
- * the launches go in the order given; with one, each list order and a
- * look-ahead search are tried and the best schedule wins: fewest event
- * launches missed, then fewest night sends, then the earliest finish, then
- * the least waiting.
+ * the launches go in the order given; with one, each list order, a
+ * look-ahead search and a local search on the best order are tried, and the
+ * best schedule wins: fewest event launches missed, then fewest night sends,
+ * then the least time past the finish time, then the earliest the last ship
+ * can be collected, then the least idle overnight, then the last return.
  */
+/** The player's nights as the scheduler sees them, for counting what fits before a finish time. */
+export type SleepClock = Pick<ClockScheduleInput, "startMs" | "sleep" | "utcOffsetAt" | "awakeForSeconds">;
+
+/** What fits on a slot before a finish time when sends go only while the player is up (all from t=0). */
+export type SleepDeadlineCounter = {
+  /**
+   * How many back-to-back launches of `durationSeconds` a slot free at
+   * `freeSeconds` fits by `deadlineSeconds`, each sent once the player is up.
+   * Launches at least that long fit no more of them.
+   */
+  slotsFor: (freeSeconds: number, durationSeconds: number, deadlineSeconds: number) => number;
+  /**
+   * When a slot free at `freeSeconds` can first send, and how long each night
+   * after that lasts before `deadlineSeconds` (cut to it). A night keeps the
+   * slot busy only while the launch sent before bed is still out.
+   */
+  nightsFor: (freeSeconds: number, deadlineSeconds: number) => { firstSendSeconds: number; nightSeconds: number[] };
+};
+
+/** Null without sleep hours. */
+export function sleepDeadlineCounter(clock: SleepClock): SleepDeadlineCounter | null {
+  if (!clock.sleep || sleepLengthMinutes(clock.sleep) <= 0) {
+    return null;
+  }
+  const calendar = new SleepCalendar(
+    clock.startMs,
+    clock.sleep,
+    clock.utcOffsetAt ?? localUtcOffsetAt,
+    Math.max(0, clock.awakeForSeconds ?? 0)
+  );
+  return {
+    slotsFor: (freeSeconds, durationSeconds, deadlineSeconds) => {
+      if (!(durationSeconds > 0)) {
+        return 0;
+      }
+      let count = 0;
+      let free = Math.max(0, freeSeconds);
+      for (;;) {
+        const end = calendar.awake(free) + durationSeconds;
+        if (end > deadlineSeconds + 1e-6) {
+          return count;
+        }
+        count += 1;
+        free = end;
+      }
+    },
+    nightsFor: (freeSeconds, deadlineSeconds) => {
+      const firstSendSeconds = calendar.awake(Math.max(0, freeSeconds));
+      return {
+        firstSendSeconds,
+        nightSeconds: firstSendSeconds < deadlineSeconds ? calendar.nightsBetween(firstSendSeconds, deadlineSeconds) : [],
+      };
+    },
+  };
+}
+
 export function scheduleAroundSleep(input: ClockScheduleInput): ClockSchedule {
   const prepared = prepare(input);
   if (!prepared.calendar) {
@@ -673,8 +904,10 @@ export function scheduleAroundSleep(input: ClockScheduleInput): ClockSchedule {
   const policies: Policy[] = input.effort === "quick" ? ["original", "fit-lpt", "fit-spt"] : ["original", "lpt", "spt", "fit-lpt", "fit-spt"];
   let best: State | null = null;
   let bestScore: Score | null = null;
+  const tried: Array<{ state: State; score: Score }> = [];
   const consider = (state: State) => {
-    const stateScore = score(state);
+    const stateScore = score(prepared, state);
+    tried.push({ state, score: stateScore });
     if (!bestScore || scoreBefore(stateScore, bestScore)) {
       best = state;
       bestScore = stateScore;
@@ -689,6 +922,21 @@ export function scheduleAroundSleep(input: ClockScheduleInput): ClockSchedule {
     consider(rollout(prepared, "fit-lpt"));
     consider(rollout(prepared, "fit-spt"));
   }
+  if (input.effort !== "quick") {
+    // From the best few distinct schedules: one local optimum is often not the best.
+    const starts = tried
+      .sort((a, b) => (scoreBefore(a.score, b.score) ? -1 : scoreBefore(b.score, a.score) ? 1 : 0))
+      .filter((entry, index, all) => index === 0 || scoreBefore(all[index - 1].score, entry.score))
+      .slice(0, IMPROVE_STARTS);
+    const budget = { work: IMPROVE_WORK_LIMIT };
+    for (const [index, entry] of starts.entries()) {
+      // Each start gets its share of what is left; the last takes it all.
+      const share = { work: budget.work / (starts.length - index) };
+      const spent = share.work;
+      consider(improve(prepared, entry.state, share));
+      budget.work -= spent - share.work;
+    }
+  }
   return toSchedule(input, prepared, best!);
 }
 
@@ -698,21 +946,25 @@ export type StartTimeOption = {
   schedule: ClockSchedule;
   /** Seconds from the given start to the last return. */
   finishSeconds: number;
+  /** Seconds from the given start to when the player is up to collect the last ship. */
+  collectSeconds: number;
 };
 
 /**
  * The best time to start within the next `withinSeconds` (on the clock's
  * `stepSeconds` marks, awake times only): ships in the air still land when
  * they land, and the plan's launches all move with the start. Best is the
- * fewest night sends, then the earliest finish, then the fewest relaunches
+ * fewest night sends, then the least time past the finish time, then the
+ * earliest the last ship can be collected, then the fewest relaunches
  * waiting for the morning. A wait overnight usually costs what starting
- * later would, so a later start rarely finishes sooner; it does when one
- * start time dodges several waits at once. Plans with an event are tied to
- * it and aren't scanned.
+ * later would, so a later start rarely gets the plan done sooner; it does
+ * when one start time dodges several waits at once. Plans with an event are
+ * tied to it and aren't scanned. `current` is the schedule from the given
+ * start, when it's already worked out.
  */
 export function bestStartTime(
   input: ClockScheduleInput,
-  options: { stepSeconds?: number; withinSeconds?: number } = {}
+  options: { stepSeconds?: number; withinSeconds?: number; current?: ClockSchedule } = {}
 ): { current: StartTimeOption; best: StartTimeOption } | null {
   if (!input.sleep || sleepLengthMinutes(input.sleep) === 0 || input.event) {
     return null;
@@ -727,15 +979,20 @@ export function bestStartTime(
     awakeForSeconds: offset === 0 ? input.awakeForSeconds : 0,
     laneFreeSeconds: input.laneFreeSeconds.map((seconds) => Math.max(0, seconds - offset)),
     fixed: input.fixed?.map((launch) => ({ ...launch, startSeconds: Math.max(0, launch.startSeconds - offset) })),
+    ...(input.finishBySeconds != null ? { finishBySeconds: input.finishBySeconds - offset } : {}),
   });
-  const option = (offset: number, effort: "quick" | "full"): StartTimeOption => {
-    const schedule = scheduleAroundSleep(shifted(offset, effort));
-    return { offsetSeconds: offset, schedule, finishSeconds: offset + schedule.makespanSeconds };
+  const toOption = (offset: number, schedule: ClockSchedule): StartTimeOption => {
+    const finishSeconds = offset + schedule.makespanSeconds;
+    const collectMs = nextAwakeMs(input.startMs + finishSeconds * 1000, input.sleep!, offsetAt);
+    return { offsetSeconds: offset, schedule, finishSeconds, collectSeconds: (collectMs - input.startMs) / 1000 };
   };
+  const option = (offset: number, effort: "quick" | "full"): StartTimeOption => toOption(offset, scheduleAroundSleep(shifted(offset, effort)));
+  // As the schedule itself is scored: keep to the finish time, then the earliest the last ship can be collected.
   const rank = (candidate: StartTimeOption): number[] => [
     candidate.schedule.late,
     candidate.schedule.alarms,
-    candidate.finishSeconds,
+    input.finishBySeconds != null ? Math.max(0, candidate.finishSeconds - input.finishBySeconds) : 0,
+    candidate.collectSeconds,
     candidate.schedule.waits.length,
     candidate.schedule.waitSeconds,
   ];
@@ -747,7 +1004,7 @@ export function bestStartTime(
     const candidate = option(offset, "quick");
     if (!best || scoreBefore(rank(candidate), rank(best))) best = candidate;
   }
-  const current = option(0, input.effort ?? "full");
+  const current = options.current ? toOption(0, options.current) : option(0, input.effort ?? "full");
   if (!best) {
     return { current, best: current };
   }

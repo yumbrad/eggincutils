@@ -6,6 +6,7 @@ import { assignLockedLaunches, groupLockedLaunches, sanitizeLockedLaunches, type
 import { planForTarget, type PlannerOptions, type PlannerResult } from "./planner";
 import type { PlayerProfile } from "./profile";
 import type { MissionOption } from "./ship-data";
+import { scheduleAroundSleep, type SleepWindow } from "./sleep-schedule";
 import { TRILLION as T } from "./virtue-fuel";
 
 const SOLVER_TIMEOUT_MS = 120_000;
@@ -42,6 +43,38 @@ function launchesOf(result: PlannerResult, ship: string, durationType?: string):
   return result.missions
     .filter((row) => !row.inAir && row.ship === ship && (!durationType || row.durationType === durationType))
     .reduce((sum, row) => sum + row.launches, 0);
+}
+
+// Bed at 23:00, up at 07:00, on UTC clocks; the plans start at 20:00.
+const NIGHTS: SleepWindow = { bedMinutes: 23 * 60, wakeMinutes: 7 * 60 };
+const EVENING_MS = Date.UTC(2026, 10, 23, 20, 0);
+const utc = () => 0;
+
+/** The plan as the page flies it: every launch sent only while the player is up. */
+function flownAround(sleep: SleepWindow, finishWithinSeconds: number) {
+  return (result: PlannerResult) => {
+    const schedule = scheduleAroundSleep({
+      startMs: EVENING_MS,
+      sleep,
+      utcOffsetAt: utc,
+      laneFreeSeconds: [0, 0, 0],
+      stages: [{
+        kinds: result.missions
+          .filter((row) => !row.inAir && row.launches > 0)
+          .map((row, index) => ({
+            key: `${row.missionId}|${index}`,
+            durationSeconds: row.durationSeconds,
+            count: row.launches,
+            chain: `${row.ship}|${row.durationType}`,
+            rank: row.level,
+          })),
+      }],
+    });
+    return {
+      seconds: schedule.makespanSeconds,
+      lateLaunches: schedule.sends.filter((send) => send.endSeconds > finishWithinSeconds).length,
+    };
+  };
 }
 
 function lockedOf(result: PlannerResult, ship: string): number {
@@ -319,6 +352,96 @@ describe("a finish time", () => {
       // Two slots are busy for 12 hours: 3 + 3 + 7 shorts fit.
       expect(launchesOf(result, "CHICKFIANT", "SHORT")).toBe(13);
       expect(result.schedule.totalSeconds).toBeLessThanOrEqual(24 * 3600);
+    },
+    SOLVER_TIMEOUT_MS
+  );
+
+  it(
+    "holds to the plan as the player will fly it",
+    async () => {
+      // As if each plan waited 7 hours overnight: 21 shorts (22.4h) come to 29.4h, so it re-plans
+      // from 22.4h less the 5.4h overrun, and 15 shorts (16h, 23h flown) fit.
+      const flown = (result: PlannerResult) => ({ seconds: result.schedule.totalSeconds + 7 * 3600, lateLaunches: 0 });
+      const result = await plan([extended, chickShort], 100, [], { finishWithinSeconds: 24 * 3600, flownFinishOf: flown });
+      expect(launchesOf(result, "CHICKFIANT", "SHORT")).toBe(15);
+      expect(flown(result).seconds).toBeLessThanOrEqual(24 * 3600);
+      expect(result.budget).toEqual({ finishWithinSeconds: 24 * 3600 });
+    },
+    SOLVER_TIMEOUT_MS
+  );
+
+  it(
+    "re-plans without the launches that land late",
+    async () => {
+      // From 20:00 a slot sends a short that lands at 23:12, then four more from 07:00, the last back
+      // at 19:48: 15 by 20:00 the next day. The 21 the day fits without nights leave six late.
+      const flown = flownAround(NIGHTS, 24 * 3600);
+      const messages: string[] = [];
+      const result = await plan([extended, chickShort], 100, [], {
+        finishWithinSeconds: 24 * 3600,
+        flownFinishOf: flown,
+        onProgress: (event) => messages.push(event.message),
+      });
+      expect(launchesOf(result, "CHICKFIANT", "SHORT")).toBe(15);
+      expect(flown(result)).toEqual({ seconds: 23.8 * 3600, lateLaunches: 0 });
+      expect(messages).toContain("6 launches land after the finish time; re-planning with 15 launches at most…");
+      expect(result.budget).toEqual({ finishWithinSeconds: 24 * 3600 });
+    },
+    SOLVER_TIMEOUT_MS
+  );
+
+  it(
+    "counts each slot's launches around the nights",
+    async () => {
+      const flown = flownAround(NIGHTS, 24 * 3600);
+      const messages: string[] = [];
+      const result = await plan([extended, chickShort], 100, [], {
+        finishWithinSeconds: 24 * 3600,
+        flownFinishOf: flown,
+        sleepClock: { startMs: EVENING_MS, sleep: NIGHTS, utcOffsetAt: utc },
+        onProgress: (event) => messages.push(event.message),
+      });
+      expect(launchesOf(result, "CHICKFIANT", "SHORT")).toBe(15);
+      expect(flown(result).lateLaunches).toBe(0);
+      expect(messages.some((message) => message.includes("re-planning"))).toBe(false);
+    },
+    SOLVER_TIMEOUT_MS
+  );
+
+  it(
+    "leaves the nights a slot's launches can't cover",
+    async () => {
+      // A 4-hour launch yields six cubes and a 1-hour one yields one. Over two nights a slot is busy
+      // at most its 32 waking hours plus the 4 hours of each night a launch sent before bed covers:
+      // 40h, not 48h.
+      const medium: MissionOption = { ...chickShort, missionId: "chickfiant-medium", durationType: "LONG", durationSeconds: 4 * 3600, capacity: 6 };
+      const hour: MissionOption = { ...chickShort, missionId: "chickfiant-hour", durationSeconds: 3600 };
+      const flown = flownAround(NIGHTS, 48 * 3600);
+      const busy = (result: PlannerResult) =>
+        result.missions.filter((row) => !row.inAir).reduce((sum, row) => sum + row.launches * row.durationSeconds, 0);
+      const planned: number[] = [];
+      const result = await plan([medium, hour], 1000, [], {
+        finishWithinSeconds: 48 * 3600,
+        flownFinishOf: (result) => {
+          planned.push(busy(result));
+          return flown(result);
+        },
+        sleepClock: { startMs: EVENING_MS, sleep: NIGHTS, utcOffsetAt: utc },
+      });
+      expect(planned[0]).toBeLessThanOrEqual(3 * 40 * 3600);
+      expect(planned.length).toBeLessThanOrEqual(2);
+      expect(flown(result).lateLaunches).toBe(0);
+    },
+    SOLVER_TIMEOUT_MS
+  );
+
+  it(
+    "says so when the plan as flown can't fit",
+    async () => {
+      const flown = (result: PlannerResult) => ({ seconds: result.schedule.totalSeconds + 30 * 3600, lateLaunches: 0 });
+      const result = await plan([extended, chickShort], 100, [], { finishWithinSeconds: 24 * 3600, flownFinishOf: flown });
+      expect(result.budget).toEqual({ finishWithinSeconds: 24 * 3600, overFinishTime: true });
+      expect(result.notes.some((note) => note.startsWith("No plan found fits the finish time exactly"))).toBe(true);
     },
     SOLVER_TIMEOUT_MS
   );

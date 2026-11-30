@@ -598,6 +598,22 @@ describe("Path of Virtue tank mode", () => {
   );
 
   it(
+    "leaves room in an ideal first fill for the limit sliders to round up",
+    async () => {
+      // Five Henerprise EPICs are 350T, 99.4% of a 352T tank, but the Curiosity and Resilience
+      // sliders round up to 36% and 29%: 100.5%. With no shifts, the fill must leave that room.
+      const { result } = await planTank([HENERPRISE_EPIC], 10, tankOptions({ shiftCap: 0, startMode: "ideal", capacity: 352 * T }));
+      const tanks = result.virtueTanks!;
+      expect(plannedLaunches(result, "HENERPRISE")).toBe(4);
+      expect(result.targetBreakdown.shortfall).toBeCloseTo(6);
+      expect(tanks.pack.feasible).toBe(true);
+      expect(tanks.pack.totalShifts).toBe(0);
+      expect(result.notes.join("\n")).not.toContain("Refuel packing could not fit");
+    },
+    SOLVER_TIMEOUT_MS
+  );
+
+  it(
     "credits fuel carried from the first tank to the first refuel loop",
     async () => {
       // The tank holds Curiosity and Kindness for three Henerprises but no

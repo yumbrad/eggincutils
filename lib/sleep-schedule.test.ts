@@ -4,6 +4,7 @@ import {
   isAsleepAt,
   nextAwakeMs,
   scheduleAroundSleep,
+  sleepDeadlineCounter,
   sleepIntervals,
   type ClockScheduleInput,
   type ClockSchedule,
@@ -92,6 +93,50 @@ describe("scheduleAroundSleep", () => {
     for (const send of schedule.sends) {
       expect(isAsleepAt(MONDAY_9AM + send.startSeconds * 1000, NIGHT, UTC)).toBe(false);
     }
+  });
+
+  it("sends short launches first so a long one is out overnight", () => {
+    // Slot 1 is busy until 10 PM, slots 2 and 3 until noon. A 16h launch at noon would
+    // land at 4 AM and sit until 7; the short ones first keep every slot busy overnight.
+    const schedule = scheduleAroundSleep(
+      input({
+        laneFreeSeconds: [13 * HOUR, 3 * HOUR, 3 * HOUR],
+        stages: [
+          {
+            kinds: [
+              { key: "L", durationSeconds: 16 * HOUR, count: 4 },
+              { key: "S", durationSeconds: 4 * HOUR, count: 3 },
+            ],
+          },
+        ],
+      })
+    );
+    expect(schedule.waits).toEqual([]);
+    // Done overnight: collected when the player gets up, like the order that waits.
+    expect(nextAwakeMs(MONDAY_9AM + schedule.makespanSeconds * 1000, NIGHT, UTC)).toBe(at(2, 7));
+  });
+
+  it("keeps to the finish time before saving idle", () => {
+    // Same plan: the order that waits is back by 11 PM, the one that doesn't by midnight.
+    const plan = (finishBySeconds?: number) =>
+      scheduleAroundSleep(
+        input({
+          laneFreeSeconds: [13 * HOUR, 3 * HOUR, 3 * HOUR],
+          finishBySeconds,
+          stages: [
+            {
+              kinds: [
+                { key: "L", durationSeconds: 16 * HOUR, count: 4 },
+                { key: "S", durationSeconds: 4 * HOUR, count: 3 },
+              ],
+            },
+          ],
+        })
+      );
+    expect(plan().makespanSeconds).toBeGreaterThan(38 * HOUR);
+    const kept = plan(38 * HOUR);
+    expect(kept.makespanSeconds).toBeLessThanOrEqual(38 * HOUR + 1e-6);
+    expect(kept.waits).toHaveLength(1);
   });
 
   it("keeps the given order without a sleep window", () => {
@@ -202,25 +247,26 @@ describe("scheduleAroundSleep", () => {
 
 describe("bestStartTime", () => {
   it("finds a later start that dodges a wait and finishes sooner", () => {
-    // 3 PM, slot 1 busy for 16h. Starting at 4:45 PM brings every ship back while awake.
+    // 11 AM, slot 3 busy until 3 PM. From 11 AM one Defihent lands at 6:12 AM and waits for
+    // the morning; starting at noon brings every ship back while awake, 3h sooner.
     const result = bestStartTime(
       input({
-        startMs: Date.UTC(2026, 10, 23, 15, 0),
-        laneFreeSeconds: [16 * HOUR, 0, 0],
+        startMs: Date.UTC(2026, 10, 23, 11, 0),
+        laneFreeSeconds: [0, 0, 4 * HOUR],
         stages: [
           {
             kinds: [
-              { key: "H", durationSeconds: EX_HEN, count: 4 },
-              { key: "M", durationSeconds: 19.2 * HOUR, count: 2 },
-              { key: "S", durationSeconds: 6 * HOUR, count: 4 },
+              { key: "A", durationSeconds: 24 * HOUR, count: 4 },
+              { key: "B", durationSeconds: 19.2 * HOUR, count: 4 },
             ],
           },
         ],
       })
     )!;
-    expect(result.best.offsetSeconds).toBe(1.75 * HOUR);
+    expect(result.current.schedule.waits).toHaveLength(1);
+    expect(result.best.offsetSeconds).toBe(HOUR);
     expect(result.best.schedule.waits).toHaveLength(0);
-    expect(result.current.finishSeconds - result.best.finishSeconds).toBeGreaterThan(HOUR);
+    expect(result.current.finishSeconds - result.best.finishSeconds).toBeCloseTo(3 * HOUR);
   });
 
   it("finds no sooner finish when waiting overnight costs what starting later would", () => {
@@ -239,20 +285,20 @@ describe("bestStartTime", () => {
   it("starts on the clock's quarter hours", () => {
     const result = bestStartTime(
       input({
-        startMs: Date.UTC(2026, 10, 23, 15, 7),
-        laneFreeSeconds: [16 * HOUR - 7 * 60, 0, 0],
+        startMs: Date.UTC(2026, 10, 23, 11, 7),
+        laneFreeSeconds: [0, 0, 4 * HOUR - 7 * 60],
         stages: [
           {
             kinds: [
-              { key: "H", durationSeconds: EX_HEN, count: 4 },
-              { key: "M", durationSeconds: 19.2 * HOUR, count: 2 },
-              { key: "S", durationSeconds: 6 * HOUR, count: 4 },
+              { key: "A", durationSeconds: 24 * HOUR, count: 4 },
+              { key: "B", durationSeconds: 19.2 * HOUR, count: 4 },
             ],
           },
         ],
       })
     )!;
-    expect(new Date(Date.UTC(2026, 10, 23, 15, 7) + result.best.offsetSeconds * 1000).getUTCMinutes() % 15).toBe(0);
+    expect(result.best.offsetSeconds).toBeGreaterThan(0);
+    expect(new Date(Date.UTC(2026, 10, 23, 11, 7) + result.best.offsetSeconds * 1000).getUTCMinutes() % 15).toBe(0);
   });
 
   it("keeps the current start when nothing is better", () => {
@@ -264,5 +310,26 @@ describe("bestStartTime", () => {
     expect(
       bestStartTime(input({ event: { windowSeconds: 48 * HOUR, marginSeconds: 300 }, stages: [] }))
     ).toBeNull();
+  });
+});
+
+describe("sleepDeadlineCounter", () => {
+  // From Monday 9 AM: nights from 14h to 22h, 38h to 46h, 62h to 70h.
+  const counter = sleepDeadlineCounter({ startMs: MONDAY_9AM, sleep: NIGHT, utcOffsetAt: UTC })!;
+
+  it("counts back-to-back launches around the nights", () => {
+    // 4h launches: 9 AM, 1 PM, 5 PM, 9 PM (back 1 AM), then from 7 AM: 11 AM, 3 PM by 5 PM Tuesday.
+    expect(counter.slotsFor(0, 4 * HOUR, 32 * HOUR)).toBe(6);
+  });
+
+  it("lists the nights a slot sees before the finish time, cut to it", () => {
+    expect(counter.nightsFor(0, 66 * HOUR)).toEqual({ firstSendSeconds: 0, nightSeconds: [8 * HOUR, 8 * HOUR, 4 * HOUR] });
+    // A slot free at 3 AM sends from 7 AM: that night is no longer its to cover.
+    expect(counter.nightsFor(18 * HOUR, 48 * HOUR)).toEqual({ firstSendSeconds: 22 * HOUR, nightSeconds: [8 * HOUR] });
+    expect(counter.nightsFor(30 * HOUR, 20 * HOUR)).toEqual({ firstSendSeconds: 30 * HOUR, nightSeconds: [] });
+  });
+
+  it("is null without sleep hours", () => {
+    expect(sleepDeadlineCounter({ startMs: MONDAY_9AM, sleep: null, utcOffsetAt: UTC })).toBeNull();
   });
 });

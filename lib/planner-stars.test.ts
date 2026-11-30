@@ -1,10 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
+import { createDemoProfile } from "./demo-profile";
 import type { LootJson } from "./loot-data";
 import { solveWithHighs } from "./highs";
 import { planForTarget } from "./planner";
 import type { PlayerProfile } from "./profile";
-import { computeShipLevelsFromLaunchCounts, getShipOrder, type MissionOption, type ShipLaunchCounts } from "./ship-data";
+import { buildMissionOptions, computeShipLevelsFromLaunchCounts, getShipOrder, type MissionOption, type ShipLaunchCounts } from "./ship-data";
 import { shipStarsItemId } from "./ship-star-goals";
 import { TRILLION } from "./virtue-fuel";
 
@@ -220,6 +221,60 @@ describe("an edited tank holding more than its capacity", () => {
       expect(launchesOf(result, "CHICKFIANT")).toBe(3);
       expect(result.unmetItems).toEqual([]);
       expect(result.virtueTanks?.pack.totalShifts).toBe(0);
+    },
+    SOLVER_TIMEOUT_MS
+  );
+});
+
+describe("leveling launches", () => {
+  it(
+    "fly untargeted when no target finishes the plan sooner, with the mission yield index on",
+    async () => {
+      // Henliner is locked: the plan flies 40 Henerprise shorts to unlock it. Their drops count,
+      // but no target saves a launch (forced to gold meteorite it is the same 384h), so they fly
+      // untargeted for the better drops. Before, the index left their option no untargeted action.
+      vi.stubEnv("NODE_ENV", "production");
+      try {
+        const demo = createDemoProfile("main");
+        const shipLevels = demo.shipLevels.map((entry) => ({ ...entry, level: 0, unlocked: entry.ship !== "ATREGGIES" }));
+        const profile: PlayerProfile = {
+          ...demo,
+          shipLevels,
+          missionOptions: buildMissionOptions(shipLevels, demo.epicResearchFTLLevel, demo.epicResearchZerogLevel),
+          inFlightMissions: [],
+        };
+        const result = await planForTarget(profile, "puzzle-cube-4", 30, 0.5, { solverFn: solveWithHighs });
+        expect(result.notes.some((note) => note.startsWith("Mission yield index candidate reduction enabled"))).toBe(true);
+        expect(result.progression.prepLaunches.map((prep) => prep.reason)).toEqual(["Unlock ATREGGIES via HENERPRISE launches"]);
+        const leveling = result.missions.filter((row) => row.ship === "HENERPRISE" && row.durationType === "SHORT");
+        expect(leveling.reduce((sum, row) => sum + row.launches, 0)).toBe(40);
+        expect(leveling.every((row) => row.targetAfxId === 10000)).toBe(true);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+    SOLVER_TIMEOUT_MS
+  );
+
+  it(
+    "fly the target that finishes the plan sooner",
+    async () => {
+      // Henerprise is locked: 30 Voyegger shorts unlock it. Flown at neodymium they make enough
+      // that the plan is 67.2h; untargeted it would be 72h.
+      const demo = createDemoProfile("main");
+      const shipLevels = demo.shipLevels.map((entry) => ({ ...entry, level: 0, unlocked: !["HENERPRISE", "ATREGGIES"].includes(entry.ship) }));
+      const profile: PlayerProfile = {
+        ...demo,
+        shipLevels,
+        missionOptions: buildMissionOptions(shipLevels, demo.epicResearchFTLLevel, demo.epicResearchZerogLevel),
+        inFlightMissions: [],
+      };
+      const result = await planForTarget(profile, "neodymium-medallion-3", 30, 0.5, { solverFn: solveWithHighs });
+      expect(result.progression.prepLaunches.map((prep) => prep.reason)).toEqual(["Unlock HENERPRISE via VOYEGGER launches"]);
+      const leveling = result.missions.filter((row) => row.ship === "VOYEGGER" && row.durationType === "SHORT");
+      expect(leveling.reduce((sum, row) => sum + row.launches, 0)).toBe(30);
+      expect(leveling.every((row) => row.targetAfxId !== 10000)).toBe(true);
+      expect(result.expectedHours).toBeCloseTo(67.2, 1);
     },
     SOLVER_TIMEOUT_MS
   );
