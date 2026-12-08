@@ -340,8 +340,13 @@ type SolveSnapshotRequest = {
   finishWithinSeconds?: number;
   /** A start later than when the plan is built (epoch ms); left out for a start now. */
   startAtMs?: number;
-  /** A finish-time plan that starts at a dubcap expected then (epoch ms): the finish time counts from it. */
+  /**
+   * A finish-time plan that starts at a dubcap expected then (epoch ms): the finish time counts from it.
+   * Snapshot files carry it with any Dubcap start, for the timeline and the Start option.
+   */
   dubcapStartMs?: number;
+  /** Snapshot files only: the Start option, so a loaded file starts the same way; left out for now. */
+  startMode?: PlanStartMode;
   /** Snapshot files only: how far ahead the start was, in seconds; the plan moved ships in the air on that much. */
   startDelaySeconds?: number;
   /** With a finish time: the sleep hours the plan was fit to (sends only while awake); left out otherwise. */
@@ -464,6 +469,15 @@ function writePersistedPlannerSession(
  * plan as if it had been built here. The file's EID is redacted, so the plan
  * takes this device's EID. Returns why the file can't be loaded, or null.
  */
+/** JSON with every object's keys sorted, so the same values built in another order compare equal. */
+function canonicalJson(value: unknown): string {
+  return JSON.stringify(value, (_key, entry: unknown) =>
+    entry && typeof entry === "object" && !Array.isArray(entry)
+      ? Object.fromEntries(Object.entries(entry).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+      : entry
+  );
+}
+
 function storePlanFile(raw: string, deviceEid: string): string | null {
   let file: Partial<SolveInputSnapshotFile>;
   try {
@@ -503,9 +517,12 @@ function storePlanFile(raw: string, deviceEid: string): string | null {
   const requestInputs: SolveSnapshotRequest = { ...request };
   delete requestInputs.finishWithinSeconds;
   delete requestInputs.startDelaySeconds;
-  // Sleep hours only belong to the request with a finish time (otherwise they're the timeline's).
+  delete requestInputs.startMode;
+  // Sleep hours and a dubcap's start only belong to the request with a finish time (otherwise
+  // they're the timeline's).
   if (requestInputs.finishByMs == null) {
     delete requestInputs.sleepWindow;
+    delete requestInputs.dubcapStartMs;
   }
   const lastSolveRequest: LastSolveInputs = {
     ...requestInputs,
@@ -514,6 +531,10 @@ function storePlanFile(raw: string, deviceEid: string): string | null {
     ...(file.profileOverrides ? { profileOverrides: file.profileOverrides } : {}),
   };
   const plannedAt = file.output.plannedAt || file.capturedAt || new Date().toISOString();
+  // Files from before startMode was saved: a set time or a dubcap's start says which it was.
+  const startMode: PlanStartMode =
+    request.startMode ?? (request.startAtMs != null ? "custom" : request.dubcapStartMs != null ? "dubcap" : "now");
+  const nowMs = Date.now();
 
   const allowed = request.allowedShipDurations;
   const shipDurations = buildDefaultShipDurations();
@@ -543,8 +564,18 @@ function storePlanFile(raw: string, deviceEid: string): string | null {
     shipDurations,
     lockedLaunches: sanitizeLockedLaunches(request.lockedLaunches),
     ...(request.onlyLockedLaunches ? { onlyLockedLaunches: true } : {}),
-    ...(request.finishByMs != null && request.finishByMs > Date.now() ? { finishByMs: request.finishByMs, finishByOn: true } : {}),
+    ...(request.finishByMs != null && request.finishByMs > nowMs ? { finishByMs: request.finishByMs, finishByOn: true } : {}),
+    ...(startMode !== "now" ? { startMode } : {}),
+    ...(request.startAtMs != null && request.startAtMs > nowMs ? { startAtMs: request.startAtMs } : {}),
+    ...(request.dubcapStartMs != null && request.dubcapStartMs > nowMs ? { dubcapStartMs: request.dubcapStartMs } : {}),
   });
+  // The plan's sleep hours, which the Start option and its timeline go by.
+  if (request.sleepWindow) {
+    writeStoredString(
+      [LOCAL_PREF_KEYS.plannerSleep],
+      JSON.stringify({ on: true, bedMinutes: request.sleepWindow.bedMinutes, wakeMinutes: request.sleepWindow.wakeMinutes })
+    );
+  }
   writeStoredString([LOCAL_PREF_KEYS.plannerInventorySource], source);
   if (source === "main") {
     writeStoredString([LOCAL_PREF_KEYS.plannerPriorityTimePct], String(Math.round(request.priorityTime * 100)));
@@ -6904,8 +6935,9 @@ export default function MissionCraftPlannerPage() {
     // Left out when nothing is customized, so such requests compare the same as before.
     ...(profileOverrideCount(profileOverrides) > 0 ? { profileOverrides } : {}),
   };
+  // Key order aside: a loaded plan file builds its request in another order.
   const planInputsChanged =
-    !response || !lastSolveRequest || JSON.stringify(currentSolveRequest) !== JSON.stringify(lastSolveRequest);
+    !response || !lastSolveRequest || canonicalJson(currentSolveRequest) !== canonicalJson(lastSolveRequest);
   const plannerReady = highs.ready && lootData !== null;
 
   async function runBuildPlan(options: { fasterOption?: boolean } = {}) {
@@ -7299,6 +7331,9 @@ export default function MissionCraftPlannerPage() {
       ...(plannedVirtueTank ? { virtueTank: plannedVirtueTank } : {}),
       eid: profileSnapshot.eid === "DEMO" ? "DEMO" : "REDACTED",
     };
+    // A Dubcap start keeps its time even without a finish time, for the timeline and the Start option.
+    const savedDubcapStartMs =
+      lastSolveRequest.dubcapStartMs ?? (effectiveStartMode === "dubcap" ? dubcapStartMs : null);
     const payload: SolveInputSnapshotFile = {
       schemaVersion: 1,
       kind: "mission-craft-planner-solve-input",
@@ -7319,8 +7354,9 @@ export default function MissionCraftPlannerPage() {
         ...(response.plan.budget?.finishWithinSeconds !== undefined
           ? { finishWithinSeconds: response.plan.budget.finishWithinSeconds }
           : {}),
+        ...(effectiveStartMode !== "now" ? { startMode: effectiveStartMode } : {}),
         ...(lastSolveRequest.startAtMs != null ? { startAtMs: lastSolveRequest.startAtMs } : {}),
-        ...(lastSolveRequest.dubcapStartMs != null ? { dubcapStartMs: lastSolveRequest.dubcapStartMs } : {}),
+        ...(savedDubcapStartMs != null ? { dubcapStartMs: savedDubcapStartMs } : {}),
         ...(planStartDelaySeconds > 0 ? { startDelaySeconds: planStartDelaySeconds } : {}),
         // The sleep hours the plan was fit to, else the ones the timeline uses (to replay its send order).
         ...(lastSolveRequest.sleepWindow ?? sleepWindow ? { sleepWindow: lastSolveRequest.sleepWindow ?? sleepWindow! } : {}),

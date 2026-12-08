@@ -242,6 +242,7 @@ const launchRecordSchema = z.object({
   level: nonNegativeIntSchema,
   launchedAt: nonNegativeFiniteSchema,
   virtue: z.boolean(),
+  dubcapMultiplier: z.number().int().min(2).optional(),
 });
 
 const inFlightMissionSchema = z.object({

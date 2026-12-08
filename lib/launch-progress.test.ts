@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { launchesSince, MAX_RECENT_LAUNCHES, planLaunchProgress, type LaunchRecord } from "./launch-progress";
 import { parseRecentLaunches } from "./profile";
+import { getNominalMissionCapacity } from "./ship-data";
 
 let nextId = 0;
 const launch = (
@@ -94,6 +95,34 @@ describe("planLaunchProgress", () => {
     expect(progress.offPlan).toHaveLength(1);
   });
 
+  it("counts launches flown in a dubcap against the plan's dubcap rows first", () => {
+    const dubcap = (launchedAt: number): LaunchRecord => ({ ...launch("CHICKFIANT", "SHORT", 8, launchedAt, false), dubcapMultiplier: 2 });
+    const progress = planLaunchProgress({
+      missions: [
+        { ...row("CHICKFIANT", "SHORT", 8, 2, 5, true), dubcap: true },
+        { ...row("CHICKFIANT", "SHORT", 8, 2, 5), dubcap: true },
+        row("CHICKFIANT", "SHORT", 8, 17, 5),
+        { ...row("GALEGGTICA", "SHORT", 8, 1, 5), dubcap: true },
+      ],
+      prepLaunches: [],
+      fueling: null,
+      virtue: false,
+      baseline,
+      current: [
+        ...baseline,
+        dubcap(200),
+        dubcap(210),
+        // The dubcap row is full: the extra one counts as an ordinary send.
+        dubcap(220),
+        launch("CHICKFIANT", "SHORT", 8, 230, false),
+        // Flown outside the dubcap: it isn't one of the plan's dubcap launches.
+        launch("GALEGGTICA", "SHORT", 8, 240, false),
+      ],
+    });
+    expect(progress.missionDone).toEqual([0, 2, 2, 0]);
+    expect(progress.offPlan.map((entry) => entry.ship)).toEqual(["GALEGGTICA"]);
+  });
+
   it("says when the plan's start has fallen out of the kept launches", () => {
     const current = Array.from({ length: MAX_RECENT_LAUNCHES }, (_, index) => launch("HENERPRISE", "EPIC", 3, 1000 + index));
     const progress = planLaunchProgress({
@@ -123,5 +152,18 @@ describe("parseRecentLaunches", () => {
       { id: "a", ship: "HENERPRISE", durationType: "EPIC", targetAfxId: null, level: 0, launchedAt: 100, virtue: true },
       { id: "b", ship: "HENERPRISE", durationType: "EPIC", targetAfxId: 23, level: 6, launchedAt: 200, virtue: false },
     ]);
+  });
+
+  it("tags launches flown in a dubcap from their capacity", () => {
+    const ordinary = Math.floor(getNominalMissionCapacity("CHICKFIANT", "SHORT", 5)! * 1.5);
+    const launches = parseRecentLaunches(
+      [
+        { ship: "CHICKFIANT", durationType: "SHORT", status: "ARCHIVED", identifier: "a", startTimeDerived: 100, level: 5, capacity: ordinary },
+        { ship: "CHICKFIANT", durationType: "SHORT", status: "EXPLORING", identifier: "b", startTimeDerived: 200, level: 5, capacity: 2 * ordinary },
+      ],
+      {},
+      { epicResearchZerogLevel: 10 }
+    );
+    expect(launches.map((entry) => entry.dubcapMultiplier)).toEqual([undefined, 2]);
   });
 });

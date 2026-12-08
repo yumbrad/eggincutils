@@ -19,6 +19,8 @@ export type LaunchRecord = {
   launchedAt: number;
   /** Launched from the Path of Virtue farm. */
   virtue: boolean;
+  /** Launched in a capacity event (a dubcap) with this multiplier, judged from its capacity; absent for ordinary launches. */
+  dubcapMultiplier?: number;
 };
 
 /** How many launches a profile keeps, newest first; enough for a long plan. */
@@ -31,6 +33,8 @@ type ProgressMissionRow = {
   level: number;
   launches: number;
   inAir?: boolean;
+  /** Flown in the plan's dubcap. */
+  dubcap?: boolean;
 };
 
 type ProgressPrepLaunch = { ship: string; durationType: string; launches: number };
@@ -78,7 +82,9 @@ export function launchesSince(baseline: LaunchRecord[], current: LaunchRecord[])
  * launch order:
  *
  * 1. the partly fueled ship, which launches first;
- * 2. a mission row of the same ship, length and target, lowest stars first;
+ * 2. a mission row of the same ship, length and target, lowest stars first:
+ *    a launch flown in a dubcap fills the plan's dubcap rows first (then
+ *    ordinary ones), an ordinary launch only ordinary rows;
  * 3. a prep row of the same ship and length (prep flies at any target), for
  *    the launches mission rows of that shape don't already count.
  *
@@ -132,13 +138,16 @@ export function planLaunchProgress(options: {
       fuelingDone = true;
       continue;
     }
-    const row = rowOrder.find(
-      ({ row: candidate, index }) =>
-        missionLeft[index] > 0 &&
-        candidate.ship === launch.ship &&
-        candidate.durationType === launch.durationType &&
-        sameTarget(launch.ship, candidate.targetAfxId, launch.targetAfxId, UNTARGETED_ONLY_SHIPS)
-    );
+    const rowFor = (dubcapRow: boolean) =>
+      rowOrder.find(
+        ({ row: candidate, index }) =>
+          missionLeft[index] > 0 &&
+          Boolean(candidate.dubcap) === dubcapRow &&
+          candidate.ship === launch.ship &&
+          candidate.durationType === launch.durationType &&
+          sameTarget(launch.ship, candidate.targetAfxId, launch.targetAfxId, UNTARGETED_ONLY_SHIPS)
+      );
+    const row = (launch.dubcapMultiplier ?? 1) > 1 ? rowFor(true) ?? rowFor(false) : rowFor(false);
     if (row) {
       missionLeft[row.index] -= 1;
       missionDone[row.index] += 1;

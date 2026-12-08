@@ -310,7 +310,8 @@ export async function getPlayerProfile(
       const missionOptions = buildMissionOptions(shipLevels, epicResearchFTLLevel, epicResearchZerogLevel);
       const recentLaunches = parseRecentLaunches(
         [...sparseMissionInfos(decodedResponse, root, "missionArchive"), ...sparseMissionInfos(decodedResponse, root)],
-        root.lookupEnum("ei.ArtifactSpec.Name").values
+        root.lookupEnum("ei.ArtifactSpec.Name").values,
+        { epicResearchZerogLevel }
       );
       const inFlightMissions = parseInFlightMissions(
         sparseMissionInfos(decodedResponse, root),
@@ -779,11 +780,13 @@ const LAUNCHED_STATUSES = new Set(["EXPLORING", "RETURNED", "ANALYZING", "COMPLE
 /**
  * The newest MAX_RECENT_LAUNCHES launches from both farms, oldest first.
  * Missions without an identifier or launch time can't be followed and are
- * left out.
+ * left out. With `epicResearchZerogLevel`, launches flown in a dubcap are
+ * tagged from their capacity, as ships in the air are.
  */
 export function parseRecentLaunches(
   items: SparseMissionInfo[],
-  artifactAfxIdByName: Record<string, number>
+  artifactAfxIdByName: Record<string, number>,
+  options: { epicResearchZerogLevel?: number } = {}
 ): LaunchRecord[] {
   const launches: LaunchRecord[] = [];
   for (const item of items) {
@@ -794,14 +797,23 @@ export function parseRecentLaunches(
       continue;
     }
     const targetAfxIdRaw = item.targetArtifact != null ? artifactAfxIdByName[item.targetArtifact] : undefined;
+    const level = Math.max(0, Math.round(item.level || 0));
+    const multiplier =
+      options.epicResearchZerogLevel == null
+        ? 1
+        : capacityEventMultiplier(
+            { ship: item.ship, durationType: item.durationType, level, capacity: Math.max(0, Math.round(item.capacity || 0)) },
+            options.epicResearchZerogLevel
+          );
     launches.push({
       id: item.identifier,
       ship: item.ship,
       durationType: item.durationType,
       targetAfxId: typeof targetAfxIdRaw === "number" ? targetAfxIdRaw : null,
-      level: Math.max(0, Math.round(item.level || 0)),
+      level,
       launchedAt: Math.round(item.startTimeDerived),
       virtue: item.type === "VIRTUE",
+      ...(multiplier > 1 ? { dubcapMultiplier: multiplier } : {}),
     });
   }
   launches.sort((a, b) => a.launchedAt - b.launchedAt);
