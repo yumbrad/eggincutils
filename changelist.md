@@ -53,6 +53,15 @@ ingredients.
 
 **Artifact Attainment / Mission Craft Planner**
 
+- Plans consider more targets from families none of your goals use. T1 geodes now come from Cornish-Hen Corvette
+shorts targeting Solar titanium, not untargeted BCR shorts.
+  - Only the one with the most recorded drops used to be a candidate, on the theory that targeting another family
+can't change your items' rates. The loot data says it does: on 4★ CHC shorts, T1 geodes are 11.4% of a Gold
+meteorite target's drops and 12.5% of a Solar titanium one's.
+  - Now, for each item, the target whose recorded drops best support a high share stays a candidate (its share less
+two standard errors). A high share read off few drops doesn't beat a slightly lower one read off many.
+  - A target kept for one item never counts more of another item than that item's best-supported target drops.
+
 - The craft plan has a **Craft XP** column: each row's planned crafts times that artifact's XP, with the plan's total
 and the crafting level it takes you to. Crafts of an artifact's ingredients count on their own rows, not again on
 the artifact's.

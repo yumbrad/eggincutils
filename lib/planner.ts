@@ -413,6 +413,7 @@ const MAX_DISCOUNT_FACTOR = 0.9;
 const DISCOUNT_CURVE_EXPONENT = 0.2;
 const MIN_MISSION_TARGET_SAMPLE_LAUNCHES = 20;
 const MIN_MISSION_TARGET_SAMPLE_DROPS = 500;
+const UNRELATED_TARGET_SHARE_BOUND_SE = 2;
 const MISSION_SOLVER_UNMET_PENALTY_FACTOR = 1000;
 const SCORE_EPS = 1e-9;
 const PROGRESSION_MAX_DEPTH = 4;
@@ -1242,6 +1243,57 @@ function hasEnoughMissionTargetSample(target: MissionTargetLootStore, option: Mi
   return target.totalDrops / maxCapacity >= MIN_MISSION_TARGET_SAMPLE_LAUNCHES;
 }
 
+/**
+ * Which targets of families no goal uses stay candidates, each with the share
+ * of its drops it may count per goal item. Targeting another family should
+ * leave the goals' rates alone, but the loot data differs by far more than
+ * noise: on 4★ CHC shorts, T1 geodes are 11.4% of a gold meteorite target's
+ * drops and 12.5% of a solar titanium one's. So for each item, the target
+ * whose share has the best lower bound (two standard errors under its mean)
+ * stays: a real edge rather than a luckier thin sample. No target counts more
+ * of an item than that one's mean share, so a target kept for one item can't
+ * win another item on a lucky sample.
+ */
+function pickUnrelatedTargets(
+  targets: MissionTargetLootStore[],
+  relevantItems: Set<string>,
+  includeShinyRarities: ShinyRaritySelection
+): Map<MissionTargetLootStore, Record<string, number>> {
+  const shares = targets.map((target) => yieldsFromTarget(target, relevantItems, 1, includeShinyRarities));
+  const bestByItem = new Map<string, { index: number; bound: number }>();
+  targets.forEach((target, index) => {
+    for (const [itemKey, share] of Object.entries(shares[index])) {
+      const bound = share - UNRELATED_TARGET_SHARE_BOUND_SE * Math.sqrt((share * (1 - share)) / target.totalDrops);
+      const best = bestByItem.get(itemKey);
+      if (
+        !best ||
+        bound > best.bound ||
+        (bound === best.bound && target.totalDrops > targets[best.index].totalDrops)
+      ) {
+        bestByItem.set(itemKey, { index, bound });
+      }
+    }
+  });
+  const kept = new Set([...bestByItem.values()].map((best) => best.index));
+  if (kept.size === 0 && targets.length > 0) {
+    // No goal item drops here (a stars goal): the best-sampled one stays, so
+    // the ship keeps a launch to fly even when its untargeted sample is thin.
+    kept.add(targets.reduce((best, target, index) => (target.totalDrops > targets[best].totalDrops ? index : best), 0));
+  }
+  const picked = new Map<MissionTargetLootStore, Record<string, number>>();
+  targets.forEach((target, index) => {
+    if (!kept.has(index)) {
+      return;
+    }
+    const capped: Record<string, number> = {};
+    for (const [itemKey, share] of Object.entries(shares[index])) {
+      capped[itemKey] = Math.min(share, shares[bestByItem.get(itemKey)!.index][itemKey]);
+    }
+    picked.set(target, capped);
+  });
+  return picked;
+}
+
 function canMissionOptionUseLootTarget(option: MissionOption, targetAfxId: number): boolean {
   return !UNTARGETED_ONLY_SHIPS.has(option.ship) || isUntargetedTargetAfxId(targetAfxId);
 }
@@ -1274,30 +1326,24 @@ async function buildMissionActionsForOptions(
     const usableTargets = levelLoot.targets.filter(
       (target) => canMissionOptionUseLootTarget(option, target.targetAfxId) && hasEnoughMissionTargetSample(target, option)
     );
-    // Targeting a family the goals never use only raises that family's share,
-    // so those targets drop everything else at the same true rate: any edge
-    // between them is sampling noise. Keep the best-sampled one (wasmegg's
-    // optimizer does the same), next to untargeted and the related targets.
-    let unrelatedRepresentative: MissionTargetLootStore | null = null;
-    for (const target of usableTargets) {
-      if (
-        !isUntargetedTargetAfxId(target.targetAfxId) &&
-        !relatedTargets.has(target.targetAfxId) &&
-        (!unrelatedRepresentative || target.totalDrops > unrelatedRepresentative.totalDrops)
-      ) {
-        unrelatedRepresentative = target;
-      }
-    }
+    const isUnrelated = (target: MissionTargetLootStore) =>
+      !isUntargetedTargetAfxId(target.targetAfxId) && !relatedTargets.has(target.targetAfxId);
+    const unrelatedShares = pickUnrelatedTargets(usableTargets.filter(isUnrelated), relevantItems, includeShinyRarities);
 
     for (const target of usableTargets) {
-      if (
-        !isUntargetedTargetAfxId(target.targetAfxId) &&
-        !relatedTargets.has(target.targetAfxId) &&
-        target !== unrelatedRepresentative
-      ) {
-        continue;
+      let yields: Record<string, number>;
+      if (isUnrelated(target)) {
+        const shares = unrelatedShares.get(target);
+        if (!shares) {
+          continue;
+        }
+        yields = {};
+        for (const [itemKey, share] of Object.entries(shares)) {
+          yields[itemKey] = share * option.capacity;
+        }
+      } else {
+        yields = yieldsFromTarget(target, relevantItems, option.capacity, includeShinyRarities);
       }
-      const yields = yieldsFromTarget(target, relevantItems, option.capacity, includeShinyRarities);
       // A stars goal: every launch of its ship counts toward it, whatever the target.
       const starsKey = shipStarsItemKey(option.ship);
       if (relevantItems.has(starsKey)) {

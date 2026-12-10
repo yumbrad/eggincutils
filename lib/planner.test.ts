@@ -313,7 +313,7 @@ describe("planForTarget coverage handling", () => {
     expect(result.missions[0].targetAfxId).toBe(10000);
   });
 
-  it("keeps one best-sampled target of the families no goal uses", async () => {
+  it("keeps, per goal item, the target of an unused family with the best lower-bound share", async () => {
     const drops = (targetAfxId: number, totalDrops: number, cubes: number, meteorites: number) => ({
       totalDrops,
       targetAfxId,
@@ -332,11 +332,14 @@ describe("planForTarget coverage handling", () => {
             {
               level: 0,
               targets: [
-                // Tachyon stone and lunar totem targets can't change these
-                // rates. The lunar totem's better ones are a luckier, smaller
-                // sample, and would beat the tachyon stone's outright.
-                drops(1, 6000, 720, 120),
-                drops(0, 4500, 900, 135),
+                // No goal uses these families. Tachyon stone: the best-supported
+                // meteorite share (2% of 60,000). Lunar totem: cubes at 15%,
+                // clearly past the tachyon stone's 12%. Demeters necklace beats
+                // the tachyon stone at both, but by less than its thinner
+                // sample's noise, so it goes.
+                drops(1, 60000, 7200, 1200),
+                drops(0, 6000, 900, 90),
+                drops(6, 4500, 567, 99),
                 // Targets of the goals' families and untargeted always stay.
                 drops(23, 5000, 1250, 25),
                 drops(17, 5000, 250, 500),
@@ -370,7 +373,7 @@ describe("planForTarget coverage handling", () => {
         { targetItemId: "gold-meteorite-1", quantity: 1 },
       ],
     });
-    expect(result.availableCombos.map((combo) => combo.targetAfxId).sort((a, b) => a - b)).toEqual([1, 17, 23, 10000]);
+    expect(result.availableCombos.map((combo) => combo.targetAfxId).sort((a, b) => a - b)).toEqual([0, 1, 17, 23, 10000]);
   });
 
   it("filters impossible targeted rows from ships that cannot target in game", async () => {
