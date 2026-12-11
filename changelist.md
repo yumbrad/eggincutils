@@ -61,6 +61,18 @@ meteorite target's drops and 12.5% of a Solar titanium one's.
   - Now, for each item, the target whose recorded drops best support a high share stays a candidate (its share less
 two standard errors). A high share read off few drops doesn't beat a slightly lower one read off many.
   - A target kept for one item never counts more of another item than that item's best-supported target drops.
+  - Such a target stays only when it beats untargeted and your goals' own targets at that item. Path of Virtue plans,
+which keep only a few launches per item, could fill those places with one ship's near-identical targets and lose the
+other ships: three goals planned 4 days slower than the same three plus a fourth.
+  - Path of Virtue plans also keep the best target of each of the top four ship lengths per item, not only the top
+four targets.
+
+- **Avoid sends while I sleep** now applies to the dubcap too: its launches leave only while you're up, at least 15
+minutes before bed. The plan fits the event around your nights (two Defihent shorts before an extended Henerprise
+from a noon start, say) and fits only what they leave room for; the rest fly after the event at normal drops.
+  - Launches that would have left after the event's last-launch time were still counted at double drops.
+  - With Start set to **Dubcap start**, the timeline keeps the event's launches where the plan put them, so none
+fall past the cutoff.
 
 - The craft plan has a **Craft XP** column: each row's planned crafts times that artifact's XP, with the plan's total
 and the crafting level it takes you to. Crafts of an artifact's ingredients count on their own rows, not again on

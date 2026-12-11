@@ -17,8 +17,9 @@ import {
 import { VIRTUE_SHIFT_PENALTY_SECONDS } from "./virtue-tanks";
 
 // The pruning tests use made-up target ids (1-15, 50, 99) for many distinct
-// sources of the same items. The planner keeps only one target of a family
-// no goal uses, so those ids count as related here.
+// sources of the same items. The planner keeps a target of a family no goal
+// uses only when it beats untargeted at some item, so those ids count as
+// related here.
 const { syntheticTargets } = vi.hoisted(() => ({
   syntheticTargets: new Set([...Array.from({ length: 15 }, (_, index) => index + 1), 50, 99]),
 }));
@@ -1147,6 +1148,54 @@ describe("Path of Virtue tank mode", () => {
         solverFn,
       });
       expect(unpruned.notes.some((note) => note.startsWith("Tank mode kept"))).toBe(false);
+    },
+    SOLVER_TIMEOUT_MS
+  );
+
+  it(
+    "keeps another ship's best target when one ship's targets fill an item's top places",
+    async () => {
+      // Ten Henerprise extended targets trade cubes for meteorites
+      // (none beats another outright), and every one of them drops more cubes
+      // than the Henerprise standard's untargeted launch. Pruning keeps the
+      // top four pairs per item and, so one ship can't crowd out the rest, the
+      // best pair of each of the top four missions: the standard one too.
+      const drops = (targetAfxId: number, cubes: number, meteorites: number) => ({
+        totalDrops: 5000,
+        targetAfxId,
+        items: [
+          { afxId: 0, afxLevel: 1, itemId: "puzzle-cube-1", counts: [cubes, 0, 0, 0] },
+          { afxId: 0, afxLevel: 1, itemId: "gold-meteorite-1", counts: [meteorites, 0, 0, 0] },
+        ],
+      });
+      const extendedTargets = Array.from({ length: 10 }, (_, index) => index + 1);
+      const lootData = {
+        missions: [
+          {
+            afxShip: 0, afxDurationType: 0, missionId: HENERPRISE_EPIC.missionId,
+            levels: [{ level: 0, targets: extendedTargets.map((targetAfxId) => drops(targetAfxId, 2000 + 100 * targetAfxId, 1000 - 50 * targetAfxId)) }],
+          },
+          {
+            afxShip: 0, afxDurationType: 0, missionId: HENERPRISE_LONG.missionId,
+            levels: [{ level: 0, targets: [drops(10000, 250, 0)] }],
+          },
+        ],
+      } as LootJson;
+      const result = await planForTarget(profileFor([HENERPRISE_EPIC, HENERPRISE_LONG]), "puzzle-cube-1", 4, 1, {
+        objectiveMode: "virtueFuel",
+        virtueTank: tankOptions({ shiftCap: 8 }),
+        targets: [
+          { targetItemId: "puzzle-cube-1", quantity: 4 },
+          { targetItemId: "gold-meteorite-1", quantity: 1 },
+        ],
+        lootData,
+        solverFn: solveWithHighs,
+      });
+      expect(result.unmetItems).toEqual([]);
+      // Cubes: extended 10, 9, 8 and 7, and the standard; meteorites: extended 1-4.
+      expect(result.notes).toContain(
+        "Tank mode kept 9 of 11 candidate mission actions: the top 4 mission/target pairs per required item by time, by fuel and by each egg's fuel."
+      );
     },
     SOLVER_TIMEOUT_MS
   );

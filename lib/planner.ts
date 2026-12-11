@@ -1264,16 +1264,26 @@ function hasEnoughMissionTargetSample(target: MissionTargetLootStore, option: Mi
  * noise: on 4★ CHC shorts, T1 geodes are 11.4% of a gold meteorite target's
  * drops and 12.5% of a solar titanium one's. So for each item, the target
  * whose share has the best lower bound (two standard errors under its mean)
- * stays: a real edge rather than a luckier thin sample. No target counts more
- * of an item than that one's mean share, so a target kept for one item can't
- * win another item on a lucky sample.
+ * stays, when that bound beats the item's share on the targets that always
+ * stay (`baseline`: untargeted and the goals' own families): a real edge, not
+ * a luckier thin sample or a near copy of what's there already (a tank plan
+ * keeps only a few launches per item, and a ship's copies can crowd out every
+ * other ship's). No target counts more of an item than that one's mean share,
+ * so a target kept for one item can't win another item on a lucky sample.
  */
 function pickUnrelatedTargets(
   targets: MissionTargetLootStore[],
+  baseline: MissionTargetLootStore[],
   relevantItems: Set<string>,
   includeShinyRarities: ShinyRaritySelection
 ): Map<MissionTargetLootStore, Record<string, number>> {
   const shares = targets.map((target) => yieldsFromTarget(target, relevantItems, 1, includeShinyRarities));
+  const baselineShare: Record<string, number> = {};
+  for (const target of baseline) {
+    for (const [itemKey, share] of Object.entries(yieldsFromTarget(target, relevantItems, 1, includeShinyRarities))) {
+      baselineShare[itemKey] = Math.max(baselineShare[itemKey] || 0, share);
+    }
+  }
   const bestByItem = new Map<string, { index: number; bound: number }>();
   targets.forEach((target, index) => {
     for (const [itemKey, share] of Object.entries(shares[index])) {
@@ -1288,10 +1298,14 @@ function pickUnrelatedTargets(
       }
     }
   });
-  const kept = new Set([...bestByItem.values()].map((best) => best.index));
-  if (kept.size === 0 && targets.length > 0) {
-    // No goal item drops here (a stars goal): the best-sampled one stays, so
-    // the ship keeps a launch to fly even when its untargeted sample is thin.
+  const kept = new Set(
+    Array.from(bestByItem.entries())
+      .filter(([itemKey, best]) => best.bound > (baselineShare[itemKey] || 0))
+      .map(([, best]) => best.index)
+  );
+  if (kept.size === 0 && baseline.length === 0 && targets.length > 0) {
+    // Nothing else to fly (a stars goal, say, on a ship whose untargeted
+    // sample is thin): the best-sampled one stays, so the ship has a launch.
     kept.add(targets.reduce((best, target, index) => (target.totalDrops > targets[best].totalDrops ? index : best), 0));
   }
   const picked = new Map<MissionTargetLootStore, Record<string, number>>();
@@ -1342,7 +1356,12 @@ async function buildMissionActionsForOptions(
     );
     const isUnrelated = (target: MissionTargetLootStore) =>
       !isUntargetedTargetAfxId(target.targetAfxId) && !relatedTargets.has(target.targetAfxId);
-    const unrelatedShares = pickUnrelatedTargets(usableTargets.filter(isUnrelated), relevantItems, includeShinyRarities);
+    const unrelatedShares = pickUnrelatedTargets(
+      usableTargets.filter(isUnrelated),
+      usableTargets.filter((target) => !isUnrelated(target)),
+      relevantItems,
+      includeShinyRarities
+    );
 
     for (const target of usableTargets) {
       let yields: Record<string, number>;
@@ -1750,7 +1769,9 @@ function itemKeyToTierLabel(itemKey: string): string {
  * incumbents they stop on can be thousands of launches of whatever flies free.
  *
  * Per item the plan needs (anything the actions drop is in the goals'
- * closure), a pair is kept when it ranks in the top `topPerItem` by
+ * closure), a pair is kept when it ranks in the top `topPerItem`, or is the
+ * best target of a mission (ship and length) in the top `topPerItem`
+ * missions, by
  *  - time per unit: a launch's slot time over three slots plus its launch
  *    effort (VIRTUE_LAUNCH_EFFORT_SECONDS), per unit dropped;
  *  - C/I/K/R fuel per unit, where ships that burn none rank best;
@@ -1823,10 +1844,22 @@ function pruneVirtueTankActions(
     (rate) => rate.fuel,
     ...VIRTUE_REFILL_ROUTE_ORDER.map((egg) => (rate: PairRate) => rate.eggs[egg]),
   ];
+  const missionOf = (key: string) => key.slice(0, key.lastIndexOf("|"));
   for (const rates of ratesByItem.values()) {
     const entries = Array.from(rates.entries());
     for (const cost of rankings) {
-      for (const [key] of entries.sort(byCost(cost)).slice(0, topPerItem)) {
+      const sorted = entries.sort(byCost(cost));
+      for (const [key] of sorted.slice(0, topPerItem)) {
+        keptPairs.add(key);
+      }
+      // And the best target of each of the top missions: one ship's targets
+      // can drop an item at near the same rate, and its copies must not fill
+      // every place and crowd out the other ships.
+      const missions = new Set<string>();
+      for (const [key] of sorted) {
+        if (missions.size >= topPerItem) break;
+        if (missions.has(missionOf(key))) continue;
+        missions.add(missionOf(key));
         keptPairs.add(key);
       }
     }

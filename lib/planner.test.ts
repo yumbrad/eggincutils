@@ -313,7 +313,7 @@ describe("planForTarget coverage handling", () => {
     expect(result.missions[0].targetAfxId).toBe(10000);
   });
 
-  it("keeps, per goal item, the target of an unused family with the best lower-bound share", async () => {
+  describe("targets of families no goal uses", () => {
     const drops = (targetAfxId: number, totalDrops: number, cubes: number, meteorites: number) => ({
       totalDrops,
       targetAfxId,
@@ -322,58 +322,41 @@ describe("planForTarget coverage handling", () => {
         { afxId: 17, afxLevel: 1, itemId: "gold-meteorite-1", counts: [meteorites, 0, 0, 0] as [number, number, number, number] },
       ],
     });
-    mockedLoadLootData.mockResolvedValue({
-      missions: [
-        {
-          afxShip: 10,
-          afxDurationType: 1,
-          missionId: "atreggies-standard",
-          levels: [
-            {
-              level: 0,
-              targets: [
-                // No goal uses these families. Tachyon stone: the best-supported
-                // meteorite share (2% of 60,000). Lunar totem: cubes at 15%,
-                // clearly past the tachyon stone's 12%. Demeters necklace beats
-                // the tachyon stone at both, but by less than its thinner
-                // sample's noise, so it goes.
-                drops(1, 60000, 7200, 1200),
-                drops(0, 6000, 900, 90),
-                drops(6, 4500, 567, 99),
-                // Targets of the goals' families and untargeted always stay.
-                drops(23, 5000, 1250, 25),
-                drops(17, 5000, 250, 500),
-                drops(10000, 5000, 500, 200),
-              ],
-            },
-          ],
-        },
-      ],
-    });
-    mockedSolveWithHighs.mockResolvedValue({
-      Status: "Optimal",
-      Columns: { m_0: { Primal: 1 } },
+    // No goal uses these families. Tachyon stone: the best-supported meteorite
+    // share (2% of 60,000). Lunar totem: cubes at 15%, clearly past the
+    // tachyon stone's 12%. Demeters necklace beats the tachyon stone at both,
+    // but by less than its thinner sample's noise.
+    const unrelated = [drops(1, 60000, 7200, 1200), drops(0, 6000, 900, 90), drops(6, 4500, 567, 99)];
+    const combosFor = async (targets: ReturnType<typeof drops>[]) => {
+      mockedLoadLootData.mockResolvedValue({
+        missions: [{ afxShip: 10, afxDurationType: 1, missionId: "atreggies-standard", levels: [{ level: 0, targets }] }],
+      });
+      mockedSolveWithHighs.mockResolvedValue({ Status: "Optimal", Columns: { m_0: { Primal: 1 } } });
+      const profile = baseProfile();
+      profile.missionOptions = [
+        { ship: "ATREGGIES", missionId: "atreggies-standard", durationType: "LONG", level: 0, durationSeconds: 259_200, capacity: 78 },
+      ];
+      const result = await planForTarget(profile, "puzzle-cube-1", 1, 0.5, {
+        targets: [
+          { targetItemId: "puzzle-cube-1", quantity: 1 },
+          { targetItemId: "gold-meteorite-1", quantity: 1 },
+        ],
+      });
+      return result.availableCombos.map((combo) => combo.targetAfxId).sort((a, b) => a - b);
+    };
+
+    it("keeps, per goal item, the one with the best lower-bound share when it beats untargeted", async () => {
+      // Untargeted: 10% cubes, 1% meteorites.
+      expect(await combosFor([...unrelated, drops(10000, 5000, 500, 50)])).toEqual([0, 1, 10000]);
     });
 
-    const profile = baseProfile();
-    profile.missionOptions = [
-      {
-        ship: "ATREGGIES",
-        missionId: "atreggies-standard",
-        durationType: "LONG",
-        level: 0,
-        durationSeconds: 259_200,
-        capacity: 78,
-      },
-    ];
-
-    const result = await planForTarget(profile, "puzzle-cube-1", 1, 0.5, {
-      targets: [
-        { targetItemId: "puzzle-cube-1", quantity: 1 },
-        { targetItemId: "gold-meteorite-1", quantity: 1 },
-      ],
+    it("leaves them out when untargeted or a goal's own family drops the item as well", async () => {
+      // The cube and meteorite targets drop far more of their own items, and
+      // untargeted's meteorites match the tachyon stone's.
+      expect(
+        await combosFor([...unrelated, drops(23, 5000, 1250, 25), drops(17, 5000, 250, 500), drops(10000, 5000, 500, 100)])
+      ).toEqual([17, 23, 10000]);
     });
-    expect(result.availableCombos.map((combo) => combo.targetAfxId).sort((a, b) => a - b)).toEqual([0, 1, 17, 23, 10000]);
   });
 
   it("filters impossible targeted rows from ships that cannot target in game", async () => {
