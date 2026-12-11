@@ -93,7 +93,9 @@ class SleepCalendar {
     private readonly startMs: number,
     private readonly sleep: SleepWindow,
     private readonly offsetAt: UtcOffsetAt,
-    private readonly awakeForSeconds: number
+    private readonly awakeForSeconds: number,
+    /** Each night starts this much early (the planner's margin before bed). */
+    private readonly bedMarginSeconds = 0
   ) {
     this.extend(14 * 24 * 3600);
   }
@@ -103,7 +105,7 @@ class SleepCalendar {
     this.from.length = 0;
     this.to.length = 0;
     for (const night of sleepIntervals(this.startMs, this.startMs + horizon * 1000, this.sleep, this.offsetAt)) {
-      const from = Math.max((night.fromMs - this.startMs) / 1000, this.awakeForSeconds);
+      const from = Math.max((night.fromMs - this.startMs) / 1000, this.awakeForSeconds) - this.bedMarginSeconds;
       const to = (night.toMs - this.startMs) / 1000;
       if (to > from) {
         this.from.push(from);
@@ -139,12 +141,18 @@ class SleepCalendar {
 
   /** How long each night lasts between `from` and `to`, cut to them. */
   nightsBetween(from: number, to: number): number[] {
+    return this.nightsIn(from, to).map((night) => night.toSeconds - night.fromSeconds);
+  }
+
+  /** Each night between `from` and `to`, cut to them. */
+  nightsIn(from: number, to: number): Array<{ fromSeconds: number; toSeconds: number }> {
     this.reach(to);
-    const nights: number[] = [];
+    const nights: Array<{ fromSeconds: number; toSeconds: number }> = [];
     for (let index = 0; index < this.from.length && this.from[index] < to; index += 1) {
-      const seconds = Math.min(this.to[index], to) - Math.max(this.from[index], from);
-      if (seconds > 0) {
-        nights.push(seconds);
+      const fromSeconds = Math.max(this.from[index], from);
+      const toSeconds = Math.min(this.to[index], to);
+      if (toSeconds > fromSeconds) {
+        nights.push({ fromSeconds, toSeconds });
       }
     }
     return nights;
@@ -182,7 +190,10 @@ export type ClockStage = {
   ordered?: boolean;
 };
 
-/** A launch kept in its slot and order, only pushed later (prep ahead of a dubcap). */
+/**
+ * A launch kept in its slot and order, only pushed later: prep ahead of a
+ * dubcap, and a dubcap's launches as the plan timed them.
+ */
 export type ClockFixedLaunch = {
   key: string;
   lane: number;
@@ -190,7 +201,12 @@ export type ClockFixedLaunch = {
   durationSeconds: number;
   /** Slot time with no send of its own: it never waits for the morning. */
   pseudo?: boolean;
-  /** An event launch (a live dubcap's partly fueled ship): it doesn't hold the event's other launches. */
+  /**
+   * An event launch: it doesn't hold the event's other launches. With the
+   * event's start known, it's ready once its slot is free and the event is
+   * on, so a later planned start (the plan's wait for the morning) shows as a
+   * wait.
+   */
   event?: boolean;
 };
 
@@ -352,11 +368,14 @@ function prepare(input: ClockScheduleInput): Prepared {
   // far as any launch that left before it, so whatever it waited on still
   // comes first.
   const fixed = (input.fixed ?? []).slice().sort((a, b) => a.startSeconds - b.startSeconds);
+  const knownZero = input.event?.startSeconds ?? null;
   let push = 0;
   for (const launch of fixed) {
     const lane = Math.min(LANES - 1, Math.max(0, Math.round(launch.lane)));
-    const ready = Math.max(laneFree[lane], launch.startSeconds + push);
-    let start = launch.pseudo ? ready : awake(ready);
+    const planned = launch.startSeconds + push;
+    const pinnedEvent = Boolean(launch.event) && knownZero != null;
+    const ready = pinnedEvent ? Math.max(laneFree[lane], knownZero) : Math.max(laneFree[lane], planned);
+    let start = launch.pseudo ? ready : Math.max(awake(ready), pinnedEvent ? planned : ready);
     let alarm = false;
     // An event launch the morning would push past the last-launch time goes at night instead.
     if (launch.event && knownDeadline != null && start > knownDeadline && ready <= knownDeadline) {
@@ -388,7 +407,8 @@ function prepare(input: ClockScheduleInput): Prepared {
   // Chains are per stage: a stage's first rank never waits on an earlier stage's.
   const chainIds = new Map<string, number>();
   const stages: PreparedStage[] = [];
-  let seenEvent = false;
+  // Fixed event launches are the event too: ordinary launches after them wait for it to end.
+  let seenEvent = event !== null && fixed.some((launch) => launch.event);
   let total = 0;
   for (const [stageIndex, stage] of input.stages.entries()) {
     const indexes: number[] = [];
@@ -893,6 +913,37 @@ export function sleepDeadlineCounter(clock: SleepClock): SleepDeadlineCounter | 
         nightSeconds: firstSendSeconds < deadlineSeconds ? calendar.nightsBetween(firstSendSeconds, deadlineSeconds) : [],
       };
     },
+  };
+}
+
+/** When the player can send, for a plan that times sends itself (all from t=0). */
+export type SendCalendar = {
+  /** `t` when the player can send then, otherwise when they next can. */
+  awake: (t: number) => number;
+  /** The nights between `from` and `to`, cut to them. */
+  nights: (from: number, to: number) => Array<{ fromSeconds: number; toSeconds: number }>;
+};
+
+/**
+ * The player's nights for a plan that times its own sends (a dubcap's), null
+ * without sleep hours. Each night starts `bedMarginSeconds` early: the plan is
+ * drawn from when it was received, a little after it was solved, and its last
+ * sends before bed must still be before bed.
+ */
+export function sendCalendar(clock: SleepClock, bedMarginSeconds = 0): SendCalendar | null {
+  if (!clock.sleep || sleepLengthMinutes(clock.sleep) <= 0) {
+    return null;
+  }
+  const calendar = new SleepCalendar(
+    clock.startMs,
+    clock.sleep,
+    clock.utcOffsetAt ?? localUtcOffsetAt,
+    Math.max(0, clock.awakeForSeconds ?? 0),
+    Math.max(0, bedMarginSeconds)
+  );
+  return {
+    awake: (t) => calendar.awake(t),
+    nights: (from, to) => calendar.nightsIn(from, to),
   };
 }
 

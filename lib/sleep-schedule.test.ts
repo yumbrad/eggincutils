@@ -333,3 +333,36 @@ describe("sleepDeadlineCounter", () => {
     expect(sleepDeadlineCounter({ startMs: MONDAY_9AM, sleep: null, utcOffsetAt: UTC })).toBeNull();
   });
 });
+
+describe("a dubcap's launches as the plan timed them", () => {
+  // From Monday 9:00, the event's zero. Slot 1's first ship is back at 22:50, inside the plan's
+  // margin before bed, so the plan sent the next at 07:00.
+  const eventInput = (extra: Partial<ClockScheduleInput> = {}) =>
+    input({
+      fixed: [
+        { key: "def", lane: 0, startSeconds: 0, durationSeconds: 13 * HOUR + 50 * 60, event: true },
+        { key: "def", lane: 0, startSeconds: 22 * HOUR, durationSeconds: 3.2 * HOUR, event: true },
+        { key: "hen", lane: 1, startSeconds: 0, durationSeconds: EX_HEN, event: true },
+      ],
+      event: { windowSeconds: 48 * HOUR, marginSeconds: 300, startSeconds: 0 },
+      ...extra,
+    });
+
+  it("keeps their times, and a slot back before a planned morning send shows as a wait", () => {
+    const schedule = scheduleAroundSleep(eventInput());
+    expect(schedule.sends.map((send) => [send.key, send.lane, clock(schedule, send.startSeconds)])).toEqual([
+      ["def", 0, "11-23T09:00"],
+      ["hen", 1, "11-23T09:00"],
+      ["def", 0, "11-24T07:00"],
+    ]);
+    expect(schedule.late).toBe(0);
+    expect(schedule.alarms).toBe(0);
+    expect(schedule.waits.map((send) => clock(schedule, send.readySeconds))).toEqual(["11-23T22:50"]);
+  });
+
+  it("starts ordinary launches after the event ends, with no event stage", () => {
+    const schedule = scheduleAroundSleep(eventInput({ stages: [{ kinds: [{ key: "after", durationSeconds: HOUR, count: 1 }] }] }));
+    const after = schedule.sends.find((send) => send.key === "after")!;
+    expect(after.startSeconds).toBeGreaterThanOrEqual(48 * HOUR);
+  });
+});

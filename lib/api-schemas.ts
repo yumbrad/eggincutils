@@ -675,6 +675,8 @@ export const plannerResultSchema = z.object({
       launches: nonNegativeIntSchema, startSeconds: nonNegativeFiniteSchema, endSeconds: nonNegativeFiniteSchema,
       tankIndex: nonNegativeIntSchema.optional(),
     }))),
+    // The sleep hours the event was planned around (plans from before that leave it out).
+    sleep: z.object({ bedMinutes: z.number().finite(), wakeMinutes: z.number().finite() }).optional(),
   }).optional(),
   budget: z.object({
     onlyLockedLaunches: z.boolean().optional(),

@@ -56,9 +56,10 @@ const solveInputSnapshotSchema = z.object({
     // A later start: the plan saw ships in the air (and a live dubcap) this much further on.
     startAtMs: z.number().finite().optional(),
     dubcapStartMs: z.number().finite().optional(),
-    // The player's sleep hours, sent with a finish time. The solve counts each slot's launches
-    // around them, here on this machine's clock (set TZ to the player's). The page also re-plans
-    // on the timeline it draws, which this script doesn't.
+    // The player's sleep hours, sent with a finish time or a dubcap. The solve counts each slot's
+    // launches around them (and a dubcap's leave only while they're up), here on this machine's
+    // clock (set TZ to the player's). The page also re-plans on the timeline it draws, which this
+    // script doesn't.
     sleepWindow: z.object({ bedMinutes: z.number().finite(), wakeMinutes: z.number().finite() }).optional(),
     startDelaySeconds: z.number().finite().min(0).optional(),
     // Path of Virtue only; unset falls back the same way the planner page does.
@@ -904,6 +905,19 @@ async function run(options: CliOptions): Promise<RunDiagnostics> {
               startMs: loaded.snapshot.request.finishByMs - loaded.snapshot.request.finishWithinSeconds * 1000,
               sleep: loaded.snapshot.request.sleepWindow,
               awakeForSeconds: 30 * 60,
+            },
+          }
+        : {}),
+      // As the page sends it: t=0 at the plan's start (captured, plus any later start).
+      ...(loaded.snapshot.request.sleepWindow && loaded.snapshot.request.includeDubcap
+        ? {
+            dubcapSleep: {
+              startMs: Date.parse(loaded.snapshot.capturedAt) + (loaded.snapshot.request.startDelaySeconds ?? 0) * 1000,
+              sleep: loaded.snapshot.request.sleepWindow,
+              awakeForSeconds: 30 * 60,
+              ...(loaded.snapshot.request.dubcapStartMs != null && !loaded.snapshot.profile.liveDubcap
+                ? { eventStartMs: loaded.snapshot.request.dubcapStartMs }
+                : {}),
             },
           }
         : {}),

@@ -4,7 +4,11 @@ import { solveWithHighs } from "./highs";
 import type { LootJson } from "./loot-data";
 import type { PlayerProfile } from "./profile";
 import { buildMissionOptions, computeShipLevelsFromLaunchCounts, type MissionOption } from "./ship-data";
-import { DUBCAP_LAUNCH_MARGIN_SECONDS, DUBCAP_WINDOW_SECONDS, liveDubcapLaneStarts, scheduleAfterDubcap } from "./dubcap";
+import {
+  DUBCAP_BED_MARGIN_SECONDS, DUBCAP_LAUNCH_MARGIN_SECONDS, DUBCAP_WINDOW_SECONDS, FRESH_DUBCAP_WINDOW,
+  dubcapLaneRoom, dubcapLaneSpans, liveDubcapLaneStarts, scheduleAfterDubcap,
+} from "./dubcap";
+import { scheduleAroundSleep } from "./sleep-schedule";
 import { TRILLION as T } from "./virtue-fuel";
 import { plannerResultSchema, planRequestSchema, replanRequestSchema, compareRequestSchema } from "./api-schemas";
 
@@ -477,4 +481,200 @@ describe("a live dubcap event", () => {
     expect(comparison.totalLaunches).toBe(3);
     expect(comparison.expectedHours).toBeCloseTo(38.4);
   }, 120_000);
+});
+
+describe("a dubcap around the player's sleep", () => {
+  const H = 3600;
+  // Sunday noon UTC, asleep 23:00-07:00 UTC: the event's launches leave by 22:45 (the bed margin).
+  const noon = Date.UTC(2026, 11, 13, 12);
+  const sleep = { bedMinutes: 23 * 60, wakeMinutes: 7 * 60 };
+  const utc = () => 0;
+  const dubcapSleep = (startMs: number, eventStartMs?: number) => ({
+    startMs, sleep, utcOffsetAt: utc, awakeForSeconds: 0, ...(eventStartMs != null ? { eventStartMs } : {}),
+  });
+  const minuteOfDay = (ms: number) => (((ms / 60_000) % 1440) + 1440) % 1440;
+  const leavesAwake = (ms: number) => {
+    const minute = minuteOfDay(ms);
+    return minute >= sleep.wakeMinutes && minute <= sleep.bedMinutes - DUBCAP_BED_MARGIN_SECONDS / 60;
+  };
+  /** Every event launch's departure, in ms. */
+  const eventDepartures = (result: PlannerResult, zeroMs: number) =>
+    result.dubcap!.lanes.flatMap((lane) => lane.flatMap((block) => {
+      const each = (block.endSeconds - block.startSeconds) / block.launches;
+      return Array.from({ length: block.launches }, (_, launch) => zeroMs + (block.startSeconds + launch * each) * 1000);
+    }));
+  // 3 cubes doubled from extended Henerprises (38.4 h), 9 meteorites doubled from Defihent shorts (3.2 h).
+  const goals = [{ targetItemId: "puzzle-cube-1", quantity: 6 }, { targetItemId: "gold-meteorite-1", quantity: 18 }];
+
+  it("sends two Defihents before each extended Henerprise so the slot never waits on a night", async () => {
+    const options = [extended, chickfiant];
+    const result = await plan(options, 6, { targets: goals, dubcapSleep: dubcapSleep(noon, noon) });
+    const event = result.dubcap!;
+    expect(event.sleep).toEqual(sleep);
+    // All twelve fit in the event: four a slot, leaving only while the player is up.
+    expect(result.unmetItems).toEqual([]);
+    expect(launches(result, true)).toBe(12);
+    expect(launches(result, false)).toBe(0);
+    const departures = eventDepartures(result, noon);
+    expect(departures).toHaveLength(12);
+    expect(departures.every(leavesAwake)).toBe(true);
+    // A Henerprise first would land at 02:24 and leave its slot idle until 07:00: three launches, not four.
+    for (const lane of event.lanes) {
+      expect(lane[0].ship).toBe("CHICKFIANT");
+    }
+    expect(result.notes.some((note) => note.includes("leave only while you're up"))).toBe(true);
+    expectValidTimeline(result);
+
+    // The page's clock, with the launches pinned where the plan put them: nothing waits past the cutoff.
+    const fixed = event.lanes.flatMap((lane, laneIndex) => lane.flatMap((block) => {
+      const each = (block.endSeconds - block.startSeconds) / block.launches;
+      return Array.from({ length: block.launches }, (_, launch) => ({
+        key: `${block.missionRowKey}`, lane: laneIndex, startSeconds: block.startSeconds + launch * each, durationSeconds: each, event: true,
+      }));
+    }));
+    const clock = scheduleAroundSleep({
+      startMs: noon, sleep, utcOffsetAt: utc, laneFreeSeconds: [0, 0, 0], fixed, stages: [],
+      event: { windowSeconds: event.windowSeconds, marginSeconds: event.launchMarginSeconds, startSeconds: 0 },
+    });
+    expect(clock.late).toBe(0);
+    expect(clock.alarms).toBe(0);
+    expect(clock.sends.map((send) => send.startSeconds).sort((a, b) => a - b)).toEqual(
+      departures.map((ms) => (ms - noon) / 1000).sort((a, b) => a - b)
+    );
+  }, 120_000);
+
+  it("keeps the plan it had without sleep hours, night sends and all", async () => {
+    const options = [extended, chickfiant];
+    const result = await plan(options, 6, { targets: goals });
+    expect(result.dubcap!.sleep).toBeUndefined();
+    expect(launches(result, true)).toBe(12);
+    // From noon, one slot's Henerprise lands at 02:24 and its Defihents follow at once.
+    expect(eventDepartures(result, noon).some((ms) => !leavesAwake(ms))).toBe(true);
+  }, 120_000);
+
+  it("waits for the morning when the event starts while the player sleeps", async () => {
+    const threeAm = Date.UTC(2026, 11, 13, 3);
+    const result = await plan([extended], 12, { dubcapSleep: dubcapSleep(threeAm, threeAm) });
+    const departures = eventDepartures(result, threeAm);
+    expect(departures.every(leavesAwake)).toBe(true);
+    // Up at 07:00: the first launches leave four hours into the event.
+    expect(Math.min(...departures)).toBe(threeAm + 4 * H * 1000);
+    expectValidTimeline(result);
+  }, 120_000);
+
+  it("fits fewer launches when nights take their room", async () => {
+    // Defihent shorts only: a slot fits 15 back to back in 48 hours, but only 11 around two nights
+    // (12:00-22:45 four, 07:00-22:45 five, 07:00-11:55 two).
+    const meteorites = [{ targetItemId: "gold-meteorite-1", quantity: 2 * 45 }];
+    const result = await plan([chickfiant], 1, { targets: meteorites, dubcapSleep: dubcapSleep(noon, noon) });
+    expect(launches(result, true)).toBe(33);
+    expect(eventDepartures(result, noon).every(leavesAwake)).toBe(true);
+    // The rest fly after the event, at single drops.
+    expect(launches(result, false)).toBe(24);
+  }, 120_000);
+
+  it("starts a fresh event without a set start once the player is up", async () => {
+    const elevenPm = Date.UTC(2026, 11, 13, 23);
+    const result = await plan([extended], 12, { dubcapSleep: dubcapSleep(elevenPm) });
+    // Nothing to wait for but the night: the event starts at 07:00.
+    expect(result.dubcap!.startSeconds).toBe(8 * H);
+    expect(eventDepartures(result, elevenPm + 8 * H * 1000).every(leavesAwake)).toBe(true);
+    expectValidTimeline(result);
+  }, 120_000);
+
+  it("packs tanks around the nights, and the partly fueled ship opens the event at wake-up", async () => {
+    const threeAm = Date.UTC(2026, 11, 13, 3);
+    const result = await plan([extended], 2, {
+      objectiveMode: "virtueFuel", virtueTank: fuelingTank(), targets: cubeT2(2), dubcapSleep: dubcapSleep(threeAm, threeAm),
+    });
+    const event = result.dubcap!;
+    expect(result.unmetItems).toEqual([]);
+    expect(event.lanes[0][0]).toMatchObject({ fueling: true, startSeconds: 4 * H, endSeconds: 4 * H + extended.durationSeconds });
+    expect(eventDepartures(result, threeAm).every(leavesAwake)).toBe(true);
+    expect(result.virtueTanks!.pack.feasible).toBe(true);
+    expectValidTimeline(result);
+  }, 120_000);
+
+  it("packs event launches into tanks with sleep hours, Defihents first", async () => {
+    const result = await plan([extended, chickfiant], 6, {
+      objectiveMode: "virtueFuel",
+      virtueTank: { shiftCap: 4, startMode: "current", capacity: 500 * T, currentContents: { curiosity: 60 * T, kindness: 60 * T, resilience: 40 * T } },
+      targets: goals, dubcapSleep: dubcapSleep(noon, noon),
+    });
+    expect(result.unmetItems).toEqual([]);
+    expect(eventDepartures(result, noon).every(leavesAwake)).toBe(true);
+    expect(result.virtueTanks!.pack.feasible).toBe(true);
+    expectValidTimeline(result);
+  }, 120_000);
+
+  it("starts a fresh event after prep, once the player is up", async () => {
+    const shipLevels = computeShipLevelsFromLaunchCounts({
+      CHICKEN_ONE: { SHORT: 4 }, CHICKEN_NINE: { SHORT: 6 }, CHICKEN_HEAVY: { SHORT: 12 }, BCR: { SHORT: 15 },
+      MILLENIUM_CHICKEN: { SHORT: 18 }, CORELLIHEN_CORVETTE: { SHORT: 21 }, GALEGGTICA: { SHORT: 24 },
+      CHICKFIANT: { SHORT: 27 }, VOYEGGER: { SHORT: 28 },
+    });
+    const profile = { ...profileFor([]), shipLevels, missionOptions: buildMissionOptions(shipLevels, 60, 0) };
+    const result = await plan([extended], 500, { dubcapSleep: dubcapSleep(noon) }, profile);
+    expect(result.progression.prepLaunches.length).toBeGreaterThan(0);
+    const event = result.dubcap!;
+    const prep = event.fullLanes.flat().filter((block) => block.isPrep);
+    // Prep leaves only while the player is up too, and the event waits for it and the morning.
+    for (const block of prep) {
+      const each = (block.endSeconds - block.startSeconds) / block.launches;
+      for (let launch = 0; launch < block.launches; launch += 1) {
+        expect(leavesAwake(noon + (block.startSeconds + launch * each) * 1000)).toBe(true);
+      }
+    }
+    const prepEnd = Math.max(...prep.map((block) => block.endSeconds));
+    expect(event.startSeconds).toBeGreaterThanOrEqual(prepEnd);
+    expect(leavesAwake(noon + event.startSeconds * 1000)).toBe(true);
+    expect(eventDepartures(result, noon + event.startSeconds * 1000).every(leavesAwake)).toBe(true);
+    expectValidTimeline(result);
+  }, 120_000);
+
+  it("counts a locked dubcap launch's room around the nights", async () => {
+    // Defihent shorts fit 11 a slot around two nights from noon (15 without): 33 in all.
+    const lock = (count: number) => [{ ship: "CHICKFIANT", durationType: "SHORT" as const, targetAfxId: null, launches: count, dubcap: true }];
+    await expect(
+      plan([chickfiant], 1, { targets: [{ targetItemId: "gold-meteorite-1", quantity: 2 }], lockedLaunches: lock(34), dubcapSleep: dubcapSleep(noon, noon) })
+    ).rejects.toThrow(/has room for 33 .* launches around your sleep hours; 34 are locked in it\./);
+    const result = await plan([chickfiant], 1, {
+      targets: [{ targetItemId: "gold-meteorite-1", quantity: 2 }], lockedLaunches: lock(33), dubcapSleep: dubcapSleep(noon, noon),
+    });
+    expect(launches(result, true)).toBe(33);
+    expect(eventDepartures(result, noon).every(leavesAwake)).toBe(true);
+  }, 120_000);
+
+  it("plans a live event's launches around the night ahead", async () => {
+    const eightPm = Date.UTC(2026, 11, 13, 20);
+    const liveEvent = { id: "event-test", message: "DOUBLE CAPACITY!", multiplier: 2, secondsRemaining: 20 * H,
+      durationSeconds: 48 * H, ultra: false };
+    const profile = { ...profileFor([chickfiant]), liveDubcap: liveEvent };
+    const meteorites = [{ targetItemId: "gold-meteorite-1", quantity: 2 * 15 }];
+    const result = await plan([chickfiant], 1, { targets: meteorites, dubcapSleep: dubcapSleep(eightPm) }, profile);
+    const departures = eventDepartures(result, eightPm);
+    expect(departures.every(leavesAwake)).toBe(true);
+    // 20:00-22:45 fits one launch a slot (a second would leave at 23:12), 07:00-15:55 three.
+    expect(launches(result, true)).toBe(12);
+  }, 120_000);
+});
+
+describe("dubcap slots around nights", () => {
+  const H = 3600;
+  const window = { ...FRESH_DUBCAP_WINDOW, nights: [{ fromSeconds: 10 * H, toSeconds: 19 * H }, { fromSeconds: 34 * H, toSeconds: 43 * H }] };
+
+  it("splits a slot's launch time at each night", () => {
+    const cutoff = DUBCAP_WINDOW_SECONDS - DUBCAP_LAUNCH_MARGIN_SECONDS;
+    expect(dubcapLaneSpans(window, 0)).toEqual([[0, 10 * H - 1], [19 * H, 34 * H - 1], [43 * H, cutoff]]);
+    // A slot that frees up overnight starts at the morning.
+    expect(dubcapLaneSpans({ ...window, laneStartSeconds: [12 * H, 0, 0] }, 0)).toEqual([[19 * H, 34 * H - 1], [43 * H, cutoff]]);
+    expect(dubcapLaneSpans(FRESH_DUBCAP_WINDOW, 0)).toEqual([[0, cutoff]]);
+  });
+
+  it("counts back-to-back launches that wait for each morning", () => {
+    // 4 h launches: 0, 4, 8 (back at 12, asleep), 19, 23, 27, 31 (back at 35, asleep), 43, 47 (by 47:55).
+    expect(dubcapLaneRoom(window, 0, 4 * H)).toBe(9);
+    // Without nights, as many as finish by the cutoff plus one leaving before it.
+    expect(dubcapLaneRoom(FRESH_DUBCAP_WINDOW, 0, 4 * H)).toBe(Math.floor((DUBCAP_WINDOW_SECONDS - DUBCAP_LAUNCH_MARGIN_SECONDS) / (4 * H)) + 1);
+  });
 });

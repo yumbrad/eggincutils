@@ -518,10 +518,15 @@ function storePlanFile(raw: string, deviceEid: string): string | null {
   delete requestInputs.finishWithinSeconds;
   delete requestInputs.startDelaySeconds;
   delete requestInputs.startMode;
-  // Sleep hours and a dubcap's start only belong to the request with a finish time (otherwise
-  // they're the timeline's).
-  if (requestInputs.finishByMs == null) {
+  // Sleep hours and a dubcap's start only belong to the request with a finish time or a dubcap
+  // planned around sleep (otherwise they're the timeline's).
+  const dubcapAroundSleep = Boolean(request.includeDubcap && file.output.plan.dubcap?.sleep);
+  if (requestInputs.finishByMs == null && !dubcapAroundSleep) {
     delete requestInputs.sleepWindow;
+    delete requestInputs.dubcapStartMs;
+  }
+  // A running dubcap starts when the plan does.
+  if (file.output.plan.dubcap?.live) {
     delete requestInputs.dubcapStartMs;
   }
   const lastSolveRequest: LastSolveInputs = {
@@ -1746,18 +1751,34 @@ function mainFarmClockParts(plan: PlanResponse["plan"]): PlanClockParts | null {
   };
 }
 
+/** Whether a dubcap was planned around these sleep hours. */
+function plannedAroundSleep(event: NonNullable<PlanResponse["plan"]["dubcap"]>, sleep: SleepWindow): boolean {
+  return event.sleep?.bedMinutes === sleep.bedMinutes && event.sleep?.wakeMinutes === sleep.wakeMinutes;
+}
+
 /**
  * Dubcap plans: prep and locked launches keep their slots and order ahead of
- * the event; the event's launches go in any order (tank by tank) as long as
- * they leave by its last-launch time; ordinary launches follow once the event
- * is over and its ships are back. `anchorSeconds` pins a fresh event to its
- * expected start.
+ * the event, and ordinary launches follow once the event is over and its
+ * ships are back. The event's launches keep the slots and times the plan
+ * gave them, from the event's start: the plan packed them to leave by its
+ * last-launch time, around the player's nights when it has sleep hours. Only
+ * when sleep hours were set after the plan was made do they go in any order
+ * (tank by tank), as they best fit around the nights. `anchorSeconds` pins a
+ * fresh event to its expected start.
  */
-function dubcapClockParts(plan: PlanResponse["plan"], anchorSeconds: number | null): PlanClockParts | null {
+function dubcapClockParts(
+  plan: PlanResponse["plan"],
+  anchorSeconds: number | null,
+  sleep: SleepWindow | null
+): PlanClockParts | null {
   const event = plan.dubcap;
   if (!event) {
     return null;
   }
+  const pinned = !sleep || plannedAroundSleep(event, sleep);
+  // Where the event starts on the clock, and on the plan's own timeline.
+  const zeroSeconds = event.live ? 0 : Math.max(0, anchorSeconds ?? event.startSeconds);
+  const planZeroSeconds = event.live ? 0 : event.startSeconds;
   const colors = buildMissionColorMap(plan.missions);
   const inAir = inAirTimelineSeeds(plan, colors);
   const display = new Map<string, ClockDisplay>();
@@ -1777,7 +1798,14 @@ function dubcapClockParts(plan: PlanResponse["plan"], anchorSeconds: number | nu
     }
     const each = (block.endSeconds - block.startSeconds) / block.launches;
     const kind = { key, durationSeconds: each, count: block.launches, chain: `${block.ship}|${block.durationType}`, rank: block.level };
-    if (block.dubcap && block.fueling) {
+    if (block.dubcap && pinned) {
+      for (let launch = 0; launch < block.launches; launch += 1) {
+        fixed.push({
+          key, lane: laneIndex, startSeconds: zeroSeconds + block.startSeconds - planZeroSeconds + launch * each, durationSeconds: each,
+          event: true,
+        });
+      }
+    } else if (block.dubcap && block.fueling) {
       if (event.live) {
         fixed.push({ key, lane: laneIndex, startSeconds: block.startSeconds, durationSeconds: each, event: true });
       } else {
@@ -1815,7 +1843,7 @@ function dubcapClockParts(plan: PlanResponse["plan"], anchorSeconds: number | nu
       event: {
         windowSeconds: event.windowSeconds,
         marginSeconds: event.launchMarginSeconds,
-        ...(event.live ? { startSeconds: 0 } : anchorSeconds != null ? { startSeconds: Math.max(0, anchorSeconds) } : {}),
+        ...(event.live || pinned || anchorSeconds != null ? { startSeconds: zeroSeconds } : {}),
       },
     },
     display,
@@ -1883,7 +1911,7 @@ function buildPlanClock(
     return null;
   }
   const parts = plan.dubcap
-    ? dubcapClockParts(plan, anchorMs != null ? (anchorMs - options.startMs) / 1000 : null)
+    ? dubcapClockParts(plan, anchorMs != null ? (anchorMs - options.startMs) / 1000 : null, options.sleep)
     : virtueView
       ? virtueClockParts(plan, virtueView)
       : mainFarmClockParts(plan);
@@ -6921,12 +6949,17 @@ export default function MissionCraftPlannerPage() {
     ...(currentLockedLaunches.length > 0 && onlyLockedLaunches ? { onlyLockedLaunches: true } : {}),
     ...(activeFinishByMs != null ? { finishByMs: activeFinishByMs } : {}),
     ...(effectiveStartMode === "custom" && startAtMs != null ? { startAtMs } : {}),
-    // A dubcap's start only changes the solve through a finish time (which counts from it).
-    ...(effectiveStartMode === "dubcap" && activeFinishByMs != null && dubcapStartMs != null && !knownLiveDubcap
+    // A dubcap's start changes the solve through a finish time (which counts from it), and
+    // through sleep hours (which nights the event's launches go around).
+    ...(effectiveStartMode === "dubcap" &&
+    (activeFinishByMs != null || (includeDubcap && sleepWindow)) &&
+    dubcapStartMs != null &&
+    !knownLiveDubcap
       ? { dubcapStartMs }
       : {}),
-    // Sleep only changes the solve through a finish time (the plan has to fit it around the nights).
-    ...(activeFinishByMs != null && sleepWindow ? { sleepWindow } : {}),
+    // Sleep changes the solve through a finish time (the plan has to fit it around the nights) and
+    // a dubcap (its launches leave only while you're up).
+    ...((activeFinishByMs != null || includeDubcap) && sleepWindow ? { sleepWindow } : {}),
     // Left undefined in main mode so JSON.stringify drops them and main-farm
     // requests compare the same as before.
     virtueShiftCap: inventorySource === "virtue" ? virtueShiftCap : undefined,
@@ -7111,6 +7144,17 @@ export default function MissionCraftPlannerPage() {
             flownFinishOf,
             ...(finishByMs != null && clockSleep
               ? { sleepClock: { startMs: finishFromMs, sleep: clockSleep, awakeForSeconds: AWAKE_AT_START_SECONDS } }
+              : {}),
+            // The event's launches leave only while you're up, from the plan's start (a set time, or now).
+            ...(snapshotRequest.includeDubcap && clockSleep
+              ? {
+                  dubcapSleep: {
+                    startMs: solveNowMs + startDelaySeconds * 1000,
+                    sleep: clockSleep,
+                    awakeForSeconds: AWAKE_AT_START_SECONDS,
+                    ...(clockAnchorMs != null ? { eventStartMs: clockAnchorMs } : {}),
+                  },
+                }
               : {}),
             selectedConsumptionItemIds,
             solverFn: highsRef.current.solve,
@@ -8291,7 +8335,8 @@ export default function MissionCraftPlannerPage() {
                 </label>
                 <HelpTip label="Include one dubcap">
                   Uses the dubcap running when you build the plan, if there is one. Otherwise one fresh 48-hour window
-                  with double drops, once prep and current missions return; calendar waiting is excluded.
+                  with double drops, once prep and current missions return; calendar waiting is excluded. With Avoid
+                  sends while I sleep on, the event&apos;s launches leave only while you&apos;re up.
                 </HelpTip>
               </div>
               {knownLiveDubcap && (
@@ -8321,7 +8366,9 @@ export default function MissionCraftPlannerPage() {
                     Puts the plan on your clock. A slot that frees up while you&apos;re asleep waits for the morning, and
                     where the plan leaves the order open, launches go in the order that gets everything back soonest
                     with the least time sitting idle overnight. The launches themselves stay the same, except with
-                    Finish by: then the plan fits the finish time around your nights. Saved for every plan.
+                    Finish by (the plan fits the finish time around your nights) and with a dubcap (its launches leave
+                    only while you&apos;re up, at least 15 minutes before bed, so the plan fits the event around your
+                    nights). Saved for every plan.
                   </HelpTip>
                 </div>
                 {sleepPrefs.on && (

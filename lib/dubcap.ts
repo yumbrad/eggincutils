@@ -2,6 +2,15 @@ import type { HighsSolveResult } from "./highs";
 
 export const DUBCAP_WINDOW_SECONDS = 48 * 3600;
 export const DUBCAP_LAUNCH_MARGIN_SECONDS = 5 * 60;
+/**
+ * With sleep hours, event launches leave at least this long before bed: the
+ * timeline starts when the plan arrives, a few minutes after the solve, and
+ * a send planned just before bed must still be before bed there.
+ */
+export const DUBCAP_BED_MARGIN_SECONDS = 15 * 60;
+
+/** A night the player sleeps through, in seconds from an event's zero. */
+export type DubcapNight = { fromSeconds: number; toSeconds: number };
 
 /**
  * The event a plan's dubcap launches fly in. A fresh event starts once prep
@@ -20,6 +29,18 @@ export type DubcapWindow = {
    * zero: it holds `lane` until it returns, so that slot's start counts it.
    */
   fueling?: { lane: number; startSeconds: number; endSeconds: number };
+  /**
+   * With sleep hours: the player's nights, from the window's zero (each
+   * starting DUBCAP_BED_MARGIN_SECONDS before bed). Event launches leave only
+   * outside them, so a slot that frees up overnight waits for the morning.
+   */
+  nights?: DubcapNight[];
+  /**
+   * A fresh event planned around sleep that starts once the plan is ready
+   * for it: its zero, in seconds from the plan's start (prep and in-air ships
+   * back, and the player up). Absent: it starts as soon as prep is back.
+   */
+  zeroSeconds?: number;
 };
 
 export const FRESH_DUBCAP_WINDOW: DubcapWindow = {
@@ -32,6 +53,56 @@ export const FRESH_DUBCAP_WINDOW: DubcapWindow = {
 /** Seconds of a slot's event before its last launch has to leave (negative: none can). */
 export function dubcapLaneCutoffSeconds(window: DubcapWindow, lane: number): number {
   return window.windowSeconds - DUBCAP_LAUNCH_MARGIN_SECONDS - (window.laneStartSeconds[lane] || 0);
+}
+
+/**
+ * When a slot's event launches can leave, in seconds from the window's zero:
+ * from when the slot is free to the last-launch time, outside the player's
+ * nights. Each span is [from, to], `to` the latest a launch may leave (a
+ * second before a night). Without sleep hours, one span.
+ */
+export function dubcapLaneSpans(window: DubcapWindow, lane: number): Array<[number, number]> {
+  const cutoff = window.windowSeconds - DUBCAP_LAUNCH_MARGIN_SECONDS;
+  let cursor = Math.max(0, window.laneStartSeconds[lane] || 0);
+  if (cursor > cutoff) {
+    return [];
+  }
+  const spans: Array<[number, number]> = [];
+  const nights = (window.nights ?? []).slice().sort((a, b) => a.fromSeconds - b.fromSeconds);
+  for (const night of nights) {
+    if (night.toSeconds <= cursor) continue;
+    if (night.fromSeconds > cutoff) break;
+    if (night.fromSeconds - 1 >= cursor) spans.push([cursor, night.fromSeconds - 1]);
+    cursor = Math.max(cursor, night.toSeconds);
+    if (cursor > cutoff) return spans;
+  }
+  spans.push([cursor, cutoff]);
+  return spans;
+}
+
+/** Whether a launch leaving at `seconds` (from the window's zero) leaves while the player is up. */
+function leavesAwake(window: DubcapWindow, seconds: number): boolean {
+  return !(window.nights ?? []).some((night) => seconds >= night.fromSeconds - 1e-6 && seconds < night.toSeconds - 1e-6);
+}
+
+/**
+ * How many launches of one length a slot fits in the event: back to back,
+ * each leaving by the last-launch time, a slot that frees up overnight
+ * waiting for the morning.
+ */
+export function dubcapLaneRoom(window: DubcapWindow, lane: number, durationSeconds: number): number {
+  if (!(durationSeconds > 0)) {
+    return 0;
+  }
+  let count = 0;
+  let free = -Infinity;
+  for (const [from, to] of dubcapLaneSpans(window, lane)) {
+    for (let at = Math.max(free, from); at <= to + 1e-6; at += durationSeconds) {
+      count += 1;
+      free = at + durationSeconds;
+    }
+  }
+  return count;
 }
 
 /** A live event's window, or null when too little of it is left for a launch. */
@@ -107,12 +178,23 @@ export type DubcapPlan = {
   lanes: DubcapTimelineBlock[][];
   /** Actual plan schedule, including prep and ordinary launches, from now. */
   fullLanes: DubcapScheduleBlock[][];
+  /**
+   * The sleep hours the event was planned around: its launches (and the prep
+   * before it) leave only while the player is up, at least
+   * DUBCAP_BED_MARGIN_SECONDS before bed.
+   */
+  sleep?: { bedMinutes: number; wakeMinutes: number };
 };
 
-/** Prep phases wait for their predecessors to return before unlocking/leveling a ship. */
+/**
+ * Prep phases wait for their predecessors to return before unlocking/leveling
+ * a ship. With `awake` (sleep hours, from the plan's start), each launch
+ * waits for the player to be up.
+ */
 export function scheduleDubcapPrep(
   units: Array<{ id: string; launches: number; durationSeconds: number; prepOrder?: number }>,
-  inAirLaneFreeSeconds: number[] = []
+  inAirLaneFreeSeconds: number[] = [],
+  awake?: (seconds: number) => number
 ): { makespanSeconds: number; lanes: DubcapAllocationBlock[][] } {
   const free = [0, 1, 2].map((lane) => Math.max(0, inAirLaneFreeSeconds[lane] || 0));
   const lanes: DubcapAllocationBlock[][] = [[], [], []];
@@ -125,7 +207,8 @@ export function scheduleDubcapPrep(
         for (let candidate = 1; candidate < 3; candidate += 1) {
           if (free[candidate] < free[lane]) lane = candidate;
         }
-        const startSeconds = Math.max(barrier, free[lane]);
+        const ready = Math.max(barrier, free[lane]);
+        const startSeconds = awake ? awake(ready) : ready;
         const endSeconds = startSeconds + unit.durationSeconds;
         lanes[lane].push({ actionKey: unit.id, launches: 1, startSeconds, endSeconds });
         free[lane] = endSeconds;
@@ -145,9 +228,10 @@ export function scheduleDubcapPrep(
  */
 export function liveDubcapLaneStarts(
   prepUnits: Array<{ id: string; launches: number; durationSeconds: number; prepOrder?: number; preFueled?: unknown }>,
-  inAirLaneFreeSeconds: number[] = []
+  inAirLaneFreeSeconds: number[] = [],
+  awake?: (seconds: number) => number
 ): number[] {
-  const prep = scheduleDubcapPrep(prepUnits, inAirLaneFreeSeconds);
+  const prep = scheduleDubcapPrep(prepUnits, inAirLaneFreeSeconds, awake);
   const fueled = new Set(prepUnits.filter((unit) => unit.preFueled).map((unit) => unit.id));
   const prepEnd = Math.max(0, ...prep.lanes.flat().filter((block) => !fueled.has(block.actionKey)).map((block) => block.endSeconds));
   return [0, 1, 2].map((lane) =>
@@ -158,8 +242,10 @@ export function liveDubcapLaneStarts(
 type DubcapGroup = {
   indexes: number[];
   seconds: number;
-  prefixes: string[];
-  finals: string[];
+  /** Per slot, per span the slot can launch in (dubcapLaneSpans): launches that return before it ends. */
+  prefixes: string[][];
+  /** Per slot and span: the one launch that leaves last in it and may return after it. */
+  finals: string[][];
 };
 
 export type DubcapModel = {
@@ -182,6 +268,13 @@ const DUBCAP_ORDINARY_LAUNCH_BOUND = 100_000;
  * cutoff. Its final mission can return later: the event applies at launch.
  * Target choices share a physical ship/duration/level group's lane budget.
  *
+ * With sleep hours (`window.nights`), launches leave only while the player is
+ * up: each slot's launches are packed span by span (dubcapLaneSpans), each
+ * span's like a whole event's: all but its last launch return before the span
+ * ends, and the next span's launches leave once that one is back and the
+ * player is up (`dbs` when a span's first launch leaves, `dbu` whether it has
+ * any).
+ *
  * `dbmk` (hours from the window's zero) bounds the plan's finish as the
  * schedule builds it (scheduleAfterDubcap): ordinary launches start only once
  * every event lane has returned and the window has closed, so any ordinary
@@ -202,23 +295,38 @@ export function buildDubcapModel(
       groupsByOption.set(action.optionKey, indexes);
     }
   });
+  const window = actions.find((action) => action.dubcap && action.dubcapWindow)?.dubcapWindow ?? FRESH_DUBCAP_WINDOW;
+  const aroundSleep = window.nights !== undefined;
+  const spans = [0, 1, 2].map((lane) => dubcapLaneSpans(window, lane));
   const groups: DubcapGroup[] = Array.from(groupsByOption.values()).map((indexes, group) => ({
     indexes,
     seconds: Math.max(1, actions[indexes[0]].durationSeconds),
-    prefixes: [0, 1, 2].map((lane) => `dbp_${lane}_${group}`),
-    finals: [0, 1, 2].map((lane) => `dbf_${lane}_${group}`),
+    prefixes: [0, 1, 2].map((lane) =>
+      aroundSleep ? spans[lane].map((_, span) => `dbp_${lane}_${group}_${span}`) : [`dbp_${lane}_${group}`]
+    ),
+    finals: [0, 1, 2].map((lane) =>
+      aroundSleep ? spans[lane].map((_, span) => `dbf_${lane}_${group}_${span}`) : [`dbf_${lane}_${group}`]
+    ),
   }));
-  const window = actions.find((action) => action.dubcap && action.dubcapWindow)?.dubcapWindow ?? FRESH_DUBCAP_WINDOW;
   const cutoffs = [0, 1, 2].map((lane) => dubcapLaneCutoffSeconds(window, lane));
   const constraints: string[] = [];
   const bounds: string[] = [];
   const integerVars: string[] = [];
   groups.forEach((group, index) => {
-    constraints.push(`  db_count_${index}: ${group.indexes.map((i) => missionVars[i]).join(" + ")} - ${[...group.prefixes, ...group.finals].join(" - ")} = 0`);
+    const eventVars = [...group.prefixes.flat(), ...group.finals.flat()];
+    constraints.push(`  db_count_${index}: ${group.indexes.map((i) => missionVars[i]).join(" + ")}${eventVars.map((variable) => ` - ${variable}`).join("")} = 0`);
     for (let lane = 0; lane < 3; lane += 1) {
-      bounds.push(`  0 <= ${group.prefixes[lane]} <= ${Math.floor(Math.max(0, cutoffs[lane]) / group.seconds)}`);
-      bounds.push(`  0 <= ${group.finals[lane]} <= ${cutoffs[lane] >= 0 ? 1 : 0}`);
-      integerVars.push(group.prefixes[lane], group.finals[lane]);
+      if (!aroundSleep) {
+        bounds.push(`  0 <= ${group.prefixes[lane][0]} <= ${Math.floor(Math.max(0, cutoffs[lane]) / group.seconds)}`);
+        bounds.push(`  0 <= ${group.finals[lane][0]} <= ${cutoffs[lane] >= 0 ? 1 : 0}`);
+        integerVars.push(group.prefixes[lane][0], group.finals[lane][0]);
+        continue;
+      }
+      spans[lane].forEach(([from, to], span) => {
+        bounds.push(`  0 <= ${group.prefixes[lane][span]} <= ${Math.floor((to - from) / group.seconds)}`);
+        bounds.push(`  0 <= ${group.finals[lane][span]} <= 1`);
+        integerVars.push(group.prefixes[lane][span], group.finals[lane][span]);
+      });
     }
   });
   if (groups.length > 0) {
@@ -229,37 +337,88 @@ export function buildDubcapModel(
     const ordinary = actions.flatMap((action, index) => (action.dubcap ? [] : [{ action, variable: missionVars[index] }]));
     const ordinaryWork = ordinary.map(({ action, variable }) => `${action.durationSeconds / (3 * 3600)} ${variable}`);
     const prepWorkHours = prep.seconds / (3 * 3600);
+    const minus = (terms: string[]) => terms.map((term) => ` - ${term}`).join("");
     for (let lane = 0; lane < 3; lane += 1) {
-      constraints.push(`  db_time_${lane}: ${groups.map((group) => `${group.seconds / 3600} ${group.prefixes[lane]}`).join(" + ")} <= ${Math.max(0, cutoffs[lane]) / 3600}`);
-      constraints.push(`  db_last_${lane}: ${groups.map((group) => group.finals[lane]).join(" + ")} <= 1`);
-      constraints.push(`  db_finish_${lane}: dbmk - ${[...groups.flatMap((group) => [
-        `${group.seconds / 3600} ${group.prefixes[lane]}`, `${group.seconds / 3600} ${group.finals[lane]}`,
-      ]), ...ordinaryWork].join(" - ")} >= ${(window.laneStartSeconds[lane] || 0) / 3600 - prepWorkHours}`);
+      if (!aroundSleep) {
+        constraints.push(`  db_time_${lane}: ${groups.map((group) => `${group.seconds / 3600} ${group.prefixes[lane][0]}`).join(" + ")} <= ${Math.max(0, cutoffs[lane]) / 3600}`);
+        constraints.push(`  db_last_${lane}: ${groups.map((group) => group.finals[lane][0]).join(" + ")} <= 1`);
+        constraints.push(`  db_finish_${lane}: dbmk${minus([...groups.flatMap((group) => [
+          `${group.seconds / 3600} ${group.prefixes[lane][0]}`, `${group.seconds / 3600} ${group.finals[lane][0]}`,
+        ]), ...ordinaryWork])} >= ${(window.laneStartSeconds[lane] || 0) / 3600 - prepWorkHours}`);
+        continue;
+      }
+      const laneSpans = spans[lane];
+      if (laneSpans.length === 0) {
+        constraints.push(`  db_finish_${lane}: dbmk${minus(ordinaryWork)} >= ${(window.laneStartSeconds[lane] || 0) / 3600 - prepWorkHours}`);
+        continue;
+      }
+      // Hours a span's launches keep the slot: its prefixes, or all of them.
+      const work = (span: number, withFinals: boolean) => groups.flatMap((group) => [
+        `${group.seconds / 3600} ${group.prefixes[lane][span]}`,
+        ...(withFinals ? [`${group.seconds / 3600} ${group.finals[lane][span]}`] : []),
+      ]);
+      const longest = Math.max(...groups.map((group) => group.seconds));
+      const shortest = Math.min(...groups.map((group) => group.seconds));
+      laneSpans.forEach(([from, to], span) => {
+        const start = `dbs_${lane}_${span}`;
+        const used = `dbu_${lane}_${span}`;
+        // The latest a span can start: at its morning, or when the last launch of the span before
+        // it is back. Only past its end does an unused span need its time row relaxed (an earlier
+        // span's long last launch still out); the first span starts when the slot is free.
+        const latest = span === 0 ? from : Math.max(from, laneSpans[span - 1][1] + longest);
+        const overrun = Math.max(0, latest - to) / 3600;
+        bounds.push(
+          `  ${span === 0 ? (window.laneStartSeconds[lane] || 0) / 3600 : 0} <= ${start} <= ${latest / 3600}`,
+          `  0 <= ${used} <= 1`
+        );
+        integerVars.push(used);
+        const spanVars = groups.flatMap((group) => [group.prefixes[lane][span], group.finals[lane][span]]);
+        constraints.push(`  db_use_${lane}_${span}: ${spanVars.join(" + ")} - ${Math.floor((to - from) / shortest) + 1} ${used} <= 0`);
+        constraints.push(`  db_wake_${lane}_${span}: ${start} - ${from / 3600} ${used} >= 0`);
+        // Every launch but the last is back before the span ends, so the next leaves while the player is up.
+        constraints.push(
+          overrun > 0
+            ? `  db_time_${lane}_${span}: ${start} + ${work(span, false).join(" + ")} + ${overrun} ${used} <= ${to / 3600 + overrun}`
+            : `  db_time_${lane}_${span}: ${start} + ${work(span, false).join(" + ")} <= ${to / 3600}`
+        );
+        constraints.push(`  db_last_${lane}_${span}: ${groups.map((group) => group.finals[lane][span]).join(" + ")} <= 1`);
+        if (span > 0) {
+          constraints.push(`  db_chain_${lane}_${span}: ${start} - dbs_${lane}_${span - 1}${minus(work(span - 1, true))} >= 0`);
+        }
+      });
+      const last = laneSpans.length - 1;
+      constraints.push(`  db_finish_${lane}: dbmk - dbs_${lane}_${last}${minus([...work(last, true), ...ordinaryWork])} >= ${-prepWorkHours}`);
     }
     if (ordinary.length > 0) {
       constraints.push(`  db_any: ${ordinary.map(({ variable }) => variable).join(" + ")} - ${DUBCAP_ORDINARY_LAUNCH_BOUND} dbor <= ${prep.launches}`);
-      constraints.push(`  db_after: dbmk - ${window.windowSeconds / 3600} dbor - ${ordinaryWork.join(" - ")} >= ${-prepWorkHours}`);
+      constraints.push(`  db_after: dbmk - ${window.windowSeconds / 3600} dbor${minus(ordinaryWork)} >= ${-prepWorkHours}`);
     }
   }
   return { window, groups, constraints, bounds, integerVars };
 }
 
-/** Assign the solver's target counts to its physical lane packing. */
+/**
+ * Assign the solver's target counts to its physical lane packing. Each slot's
+ * launches go span by span, as early as they can: long missions first, then
+ * the span's final one, the next span's first waiting for the morning.
+ */
 export function readDubcapAllocation(
   model: DubcapModel,
   actions: DubcapAction[],
   missionCounts: Record<string, number>,
   solution: HighsSolveResult
 ): DubcapAllocation {
+  const window = model.window;
   const left = { ...missionCounts };
   const lanes: DubcapAllocationBlock[][] = [[], [], []];
-  const take = (group: DubcapGroup, lane: number, count: number) => {
+  const take = (group: DubcapGroup, lane: number, count: number, startSeconds: number): number => {
+    let at = startSeconds;
     for (const index of group.indexes) {
       const key = actions[index].key;
       const launches = Math.min(count, Math.max(0, left[key] || 0));
       if (launches > 0) {
-        const startSeconds = lanes[lane].at(-1)?.endSeconds ?? (model.window.laneStartSeconds[lane] || 0);
-        lanes[lane].push({ actionKey: key, launches, startSeconds, endSeconds: startSeconds + launches * group.seconds });
+        lanes[lane].push({ actionKey: key, launches, startSeconds: at, endSeconds: at + launches * group.seconds });
+        at += launches * group.seconds;
         left[key] -= launches;
         count -= launches;
       }
@@ -267,17 +426,29 @@ export function readDubcapAllocation(
     if (count > 0) {
       throw new Error("Dubcap lane counts do not match the planned launches.");
     }
+    return at;
   };
+  const counted = (variable: string) => Math.max(0, Math.round(solution.Columns?.[variable]?.Primal || 0));
   // Long missions first: their useful drops return sooner. Every prefix
-  // finishes before the cutoff regardless of this order.
+  // finishes before its span ends regardless of this order.
   const ordered = model.groups.slice().sort((a, b) => b.seconds - a.seconds);
   for (let lane = 0; lane < 3; lane += 1) {
-    for (const group of ordered) {
-      take(group, lane, Math.max(0, Math.round(solution.Columns?.[group.prefixes[lane]]?.Primal || 0)));
-    }
-    for (const group of ordered) {
-      take(group, lane, Math.max(0, Math.round(solution.Columns?.[group.finals[lane]]?.Primal || 0)));
-    }
+    const laneStart = window.laneStartSeconds[lane] || 0;
+    const spans = window.nights !== undefined ? dubcapLaneSpans(window, lane) : [[laneStart, Infinity] as [number, number]];
+    let free = laneStart;
+    spans.forEach(([from], span) => {
+      if (!ordered.some((group) => counted(group.prefixes[lane][span]) + counted(group.finals[lane][span]) > 0)) {
+        return;
+      }
+      let at = Math.max(free, from);
+      for (const group of ordered) {
+        at = take(group, lane, counted(group.prefixes[lane][span]), at);
+      }
+      for (const group of ordered) {
+        at = take(group, lane, counted(group.finals[lane][span]), at);
+      }
+      free = at;
+    });
   }
   if (actions.some((action) => action.dubcap && (left[action.key] || 0) > 0)) {
     throw new Error("Dubcap launches were left out of the event timeline.");
@@ -285,12 +456,17 @@ export function readDubcapAllocation(
   for (const lane of lanes) {
     for (const block of lane) {
       const seconds = (block.endSeconds - block.startSeconds) / block.launches;
-      if (block.endSeconds - seconds > model.window.windowSeconds - DUBCAP_LAUNCH_MARGIN_SECONDS + 1e-6) {
+      if (block.endSeconds - seconds > window.windowSeconds - DUBCAP_LAUNCH_MARGIN_SECONDS + 1e-6) {
         throw new Error("A dubcap launch would miss the event cutoff.");
+      }
+      for (let launch = 0; launch < block.launches; launch += 1) {
+        if (!leavesAwake(window, block.startSeconds + launch * seconds)) {
+          throw new Error("A dubcap launch would leave while the player is asleep.");
+        }
       }
     }
   }
-  return { lanes, window: model.window };
+  return { lanes, window };
 }
 
 /**
