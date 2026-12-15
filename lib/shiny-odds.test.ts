@@ -177,6 +177,32 @@ describe("expectedShinyDrops", () => {
     });
     expect(drops.total).toBeCloseTo((11 / 1000) * 10, 6);
   });
+
+  it("multiplies a dubcap row's drops by the event's multiplier", () => {
+    const loot = lootWith([500, 40, 30, 20]);
+    const ordinary = (50 / 1000) * 10;
+    const run = (missions: Parameters<typeof expectedShinyDrops>[0]["missions"], dubcapMultiplier?: number) =>
+      expectedShinyDrops({ itemKey: "interstellar_compass_4", rarity: "epic", missions, loot, zerogLevel: 0, dubcapMultiplier });
+    expect(run([{ ...mission, dubcap: true }]).total).toBeCloseTo(ordinary * 2, 6);
+    expect(run([{ ...mission, dubcap: true }], 3).total).toBeCloseTo(ordinary * 3, 6);
+    // Ordinary rows beside it are unchanged.
+    expect(run([mission, { ...mission, dubcap: true }], 2).byMission).toEqual([
+      expect.closeTo(ordinary, 6),
+      expect.closeTo(ordinary * 2, 6),
+    ]);
+  });
+
+  it("multiplies an in-air row launched in a dubcap by its own multiplier", () => {
+    const drops = expectedShinyDrops({
+      itemKey: "interstellar_compass_4",
+      rarity: "epic",
+      missions: [{ ...mission, inAirDubcapMultiplier: 3 }],
+      loot: lootWith([500, 40, 30, 20]),
+      zerogLevel: 0,
+      dubcapMultiplier: 2,
+    });
+    expect(drops.total).toBeCloseTo((50 / 1000) * 10 * 3, 6);
+  });
 });
 
 describe("shinyOddsForPlan", () => {

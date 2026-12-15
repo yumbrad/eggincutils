@@ -276,7 +276,19 @@ export type ShinyDropMission = {
   level: number;
   targetAfxId: number;
   launches: number;
+  /** Launched in the plan's dubcap: its capacity is multiplied by the event's multiplier. */
+  dubcap?: boolean;
+  /** Already in the air, launched in a dubcap with this multiplier. */
+  inAirDubcapMultiplier?: number;
 };
+
+/** A row's capacity multiplier: an in-air launch's own, the plan's dubcap's, or 1. */
+function dropCapacityMultiplier(mission: ShinyDropMission, dubcapMultiplier: number): number {
+  if (mission.inAirDubcapMultiplier && mission.inAirDubcapMultiplier > 1) {
+    return mission.inAirDubcapMultiplier;
+  }
+  return mission.dubcap ? Math.max(1, dubcapMultiplier) : 1;
+}
 
 /** Expected copies of this item at this rarity or better that the missions drop, in total and per mission row. */
 export function expectedShinyDrops(options: {
@@ -285,6 +297,8 @@ export function expectedShinyDrops(options: {
   missions: ShinyDropMission[];
   loot: LootJson;
   zerogLevel: number;
+  /** The plan's dubcap multiplier, for rows marked `dubcap`; 2 when left out. */
+  dubcapMultiplier?: number;
 }): { total: number; byMission: number[] } {
   const { itemKey, rarity, loot } = options;
   const lootByMissionId = new Map(loot.missions.map((mission) => [mission.missionId, mission]));
@@ -306,7 +320,9 @@ export function expectedShinyDrops(options: {
       shinyDrops += count < MIN_SHINY_OBSERVATIONS ? 0 : count;
     }
     const nominal = getNominalMissionCapacity(mission.ship, durationType, mission.level) || 0;
-    const capacity = Math.floor(nominal * (1 + 0.05 * Math.max(0, options.zerogLevel)));
+    const capacity =
+      Math.floor(nominal * (1 + 0.05 * Math.max(0, options.zerogLevel))) *
+      dropCapacityMultiplier(mission, options.dubcapMultiplier ?? 2);
     return (shinyDrops / target.totalDrops) * capacity * mission.launches;
   });
   return { total: byMission.reduce((sum, quantity) => sum + quantity, 0), byMission };
@@ -372,6 +388,8 @@ export function shinyOddsForPlan(options: {
   missions: ShinyDropMission[];
   loot: LootJson | null;
   zerogLevel: number;
+  /** The plan's dubcap multiplier, for its dubcap rows. */
+  dubcapMultiplier?: number;
 }): ShinyOdds[] {
   const { itemKey } = options;
   const crafts = Math.max(0, Math.round(options.plannedCrafts[itemKey] || 0));
@@ -386,8 +404,14 @@ export function shinyOddsForPlan(options: {
       maxCrafts: crafts,
     });
     const drops = options.loot
-      ? expectedShinyDrops({ itemKey, rarity, missions: options.missions, loot: options.loot, zerogLevel: options.zerogLevel })
-          .total
+      ? expectedShinyDrops({
+          itemKey,
+          rarity,
+          missions: options.missions,
+          loot: options.loot,
+          zerogLevel: options.zerogLevel,
+          dubcapMultiplier: options.dubcapMultiplier,
+        }).total
       : 0;
     const lastCraftedBefore = options.craftedBefore + Math.max(0, crafts - 1);
     return {

@@ -6444,6 +6444,7 @@ export default function MissionCraftPlannerPage() {
                   missions: response.plan.missions,
                   loot: lootData,
                   zerogLevel: response.profile.epicResearchZerogLevel,
+                  dubcapMultiplier: response.plan.dubcap?.multiplier,
                 }),
                 shinyGoal,
                 itemIdToLabel(itemId)

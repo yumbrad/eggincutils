@@ -53,6 +53,10 @@ ingredients.
 
 **Artifact Attainment / Mission Craft Planner**
 
+- Shiny odds now count dubcap drops at their real size: a planned dubcap launch's drops are multiplied by the
+event's multiplier, and a ship in the air that launched in a dubcap by its own. They used to count at normal
+capacity, which could understate the chance by a lot in a dubcap-heavy plan.
+
 - A dubcap that starts later (Start **Dubcap start**, or a **Set time** before it) now plans the wait too: each
 slot flies sends that are back 15 minutes before the dubcap starts, at normal drops. The dubcap panel lists them
 per slot under **Before the dubcap**, so a slot's last one there is the last send before the dubcap (when to stop
