@@ -66,9 +66,10 @@ import {
 import type { Inventory, PlayerProfile } from "./profile";
 import {
   buildDubcapModel, readDubcapAllocation, scheduleAfterDubcap, scheduleDubcapPrep,
+  buildDubcapGapModel, readDubcapGapAllocation, dubcapGapRoom, DUBCAP_BEFORE_MARGIN_SECONDS,
   dubcapLaneRoom, dubcapLaneSpans, liveDubcapLaneStarts, liveDubcapWindow,
   DUBCAP_BED_MARGIN_SECONDS, DUBCAP_LAUNCH_MARGIN_SECONDS, FRESH_DUBCAP_WINDOW,
-  type DubcapAllocation, type DubcapPlan, type DubcapWindow,
+  type DubcapAllocation, type DubcapAllocationBlock, type DubcapGap, type DubcapPlan, type DubcapWindow,
 } from "./dubcap";
 import {
   getVirtueFuelConfig,
@@ -131,7 +132,11 @@ type MissionAction = {
   dubcap?: boolean;
   /** Event copies: the action they copy, shared by its copies for each leveling phase. */
   dubcapOf?: string;
-  /** Event copies: the event they fly in. */
+  /** Copies for the time before an anchored event (DubcapWindow.gap): ordinary drops, back before it starts. */
+  beforeDubcap?: boolean;
+  /** Copies before the event: the action they copy, as dubcapOf. */
+  beforeDubcapOf?: string;
+  /** Event copies (and the copies before it): the event they fly in. */
   dubcapWindow?: DubcapWindow;
 };
 
@@ -166,6 +171,8 @@ type PlanMissionRow = {
   rowKey?: string;
   /** Launch during the single modeled double-capacity event. */
   dubcap?: boolean;
+  /** Ordinary launches before a dubcap that starts later, back before it does. */
+  beforeDubcap?: boolean;
   /** How many of the row's launches are locked launches (lib/locked-launches). */
   lockedLaunches?: number;
 };
@@ -369,6 +376,15 @@ export type PlannerOptions = {
    * fresh event starts once prep and in-air ships are back and they're up.
    */
   dubcapSleep?: SleepClock & { eventStartMs?: number };
+  /**
+   * With a dubcap that hasn't started: when it starts, in seconds from the
+   * plan's start (its set start, or now). The event is pinned there, slots
+   * still busy then join it late, and the time before it carries ordinary
+   * sends that are back before it starts (DubcapWindow.gap). A finish time
+   * then counts from the plan's start, like the plan's own schedule. Without
+   * it, a fresh event starts once prep and in-air ships are back.
+   */
+  dubcapStartSeconds?: number;
   selectedConsumptionItemIds?: string[];
   maxSolveMs?: number;
   disableMissionYieldIndex?: boolean;
@@ -2780,7 +2796,7 @@ async function solveUnifiedCraftMissionPlan(options: {
     objectiveMode,
     minimumTimePriority,
     closure,
-    actions,
+    actions: givenActions,
     geRef,
     fuelRef = 1,
     timeRef,
@@ -2803,6 +2819,11 @@ async function solveUnifiedCraftMissionPlan(options: {
     onSolveMetrics,
     solverFn: solverFnOption,
   } = options;
+  // Copies before an anchored event take no columns: the solve splits ordinary launches between
+  // the time before it and after it (buildDubcapGapModel), and they get what goes before. A leveling
+  // ship's copies keep theirs (they credit later leveling phases, as its event copies do).
+  const beforeCopies = givenActions.filter((action) => action.beforeDubcap && action.optionKey.endsWith("|before"));
+  const actions = beforeCopies.length > 0 ? givenActions.filter((action) => !beforeCopies.includes(action)) : givenActions;
   const effectiveTargetCraftedOnlyKeys = targetCraftedOnlyKeys || (targetCraftedOnly && isCraftedOnlyEligibleGoalKey(targetKey) ? new Set([targetKey]) : new Set<string>());
   const solve = solverFnOption ?? await getDefaultSolverFn();
   const {
@@ -2814,10 +2835,11 @@ async function solveUnifiedCraftMissionPlan(options: {
     craftFloorByItem,
   } = craftSkeleton || buildCraftModelSkeleton({ profile, targetKey, quantity, closure, consumptionOptions });
   const missionVars = actions.map((_, index) => `m_${index}`);
-  const dubcapModel = buildDubcapModel(actions, missionVars, (() => {
+  // Launches the plan makes before the event (prep and ordinary locked launches).
+  const dubcapPrep = (() => {
     const prep = { launches: 0, seconds: 0 };
     for (const [optionKey, requirement] of Object.entries(requiredMissionLaunches)) {
-      const action = actions.find((entry) => !entry.dubcap && entry.optionKey === optionKey);
+      const action = actions.find((entry) => !entry.dubcap && !entry.beforeDubcap && entry.optionKey === optionKey);
       const launches = Math.max(0, Math.round(requirement.launches));
       if (action && launches > 0) {
         prep.launches += launches;
@@ -2835,7 +2857,19 @@ async function solveUnifiedCraftMissionPlan(options: {
       }
     }
     return prep;
-  })());
+  })();
+  // Sends before an anchored event: ordinary launches flown before it, back before it starts. Not those
+  // of a prep option or a locked ship and length, which fly first as they are.
+  const dubcapGapModel =
+    givenActions.some((action) => action.beforeDubcap)
+      ? buildDubcapGapModel(actions, missionVars, beforeCopies, (action) =>
+          !requiredMissionLaunches[action.optionKey] &&
+          !(lockedLaunches?.first && lockedLaunches.groups.some((group) =>
+            !group.dubcap && group.ship === action.ship && group.durationType === action.durationType))
+        )
+      : null;
+  const dubcapModel = buildDubcapModel(actions, missionVars, dubcapPrep, dubcapGapModel?.excluded);
+
   const consumptionVars = consumptionOptions.map((_, index) => `x_${index}`);
   const normalizedGeRef = Math.max(1, geRef);
   const normalizedFuelRef = Math.max(1, fuelRef);
@@ -2953,7 +2987,9 @@ async function solveUnifiedCraftMissionPlan(options: {
         (slotTimeWeight * missionObjectiveWeight * (actions[index].durationSeconds / 3)) / normalizedTimeRef +
         missionLaunchTiebreakCoeff +
         (isUntargetedTargetAfxId(actions[index].targetAfxId) ? 0 : targetedTiebreakCoeff) +
-        (dubcapModel.groups.length > 0 && !actions[index].dubcap ? missionObjectiveWeight / normalizedTimeRef : 0);
+        (dubcapModel.groups.length > 0 && !actions[index].dubcap && !actions[index].beforeDubcap
+          ? missionObjectiveWeight / normalizedTimeRef
+          : 0);
       objectiveTerms.push({
         coefficient,
         variable: missionVars[index],
@@ -3009,6 +3045,7 @@ async function solveUnifiedCraftMissionPlan(options: {
 
   lines.push("Subject To");
   lines.push(...dubcapModel.constraints);
+  if (dubcapGapModel) lines.push(...dubcapGapModel.constraints);
   for (const model of craftModels) {
     const shortfallVar = craftShortfallVars.get(model.itemKey);
     if (shortfallVar) {
@@ -3090,7 +3127,9 @@ async function solveUnifiedCraftMissionPlan(options: {
     if (safeLaunches <= 0) {
       continue;
     }
-    const actionIndexes = (actionIndexesByOption.get(optionKey) || []).filter((index) => !actions[index].dubcap);
+    const actionIndexes = (actionIndexesByOption.get(optionKey) || []).filter(
+      (index) => !actions[index].dubcap && !actions[index].beforeDubcap
+    );
     if (actionIndexes.length === 0) {
       throw new Error(`required prep mission option has no compatible actions: ${optionKey}`);
     }
@@ -3151,7 +3190,14 @@ async function solveUnifiedCraftMissionPlan(options: {
   if (budget?.deadline) {
     const rows = deadlineRows(budget.deadline, actions, missionVars);
     if (dubcapModel.groups.length > 0) {
-      rows.push(`  dl_db: dbmk <= ${formatLpNumber(budget.deadline.seconds / 3600)}`);
+      // dbmk counts from the event's zero; an anchored event's is that far into the plan.
+      const eventZero = dubcapModel.window.anchored ? dubcapModel.window.zeroSeconds ?? 0 : 0;
+      rows.push(`  dl_db: dbmk <= ${formatLpNumber(Math.max(0, budget.deadline.seconds - eventZero) / 3600)}`);
+    }
+    // The sends before an anchored event are back by the finish time too (when a ship in the air or
+    // prep doesn't already hold a slot past it: then no plan can, and the other rows leave it short).
+    if (dubcapGapModel && Math.max(0, ...dubcapGapModel.gap.laneStartSeconds) <= budget.deadline.seconds) {
+      rows.push(`  dl_dg: dgmk <= ${formatLpNumber(budget.deadline.seconds / 3600)}`);
     }
     lines.push(...rows);
     lockedConstraintCount += rows.length;
@@ -3540,6 +3586,7 @@ async function solveUnifiedCraftMissionPlan(options: {
 
   lines.push("Bounds");
   lines.push(...dubcapModel.bounds);
+  if (dubcapGapModel) lines.push(...dubcapGapModel.bounds);
   for (const model of craftModels) {
     lines.push(`  ${formatLpNumber(partialPlan ? 0 : model.craftFloor)} <= ${model.craftVar} <= ${formatLpNumber(model.craftBound)}`);
     const shortfallVar = craftShortfallVars.get(model.itemKey);
@@ -3618,6 +3665,7 @@ async function solveUnifiedCraftMissionPlan(options: {
         ...tankLaunchIntegerVars,
         ...makespanRoundVars,
         ...dubcapModel.integerVars,
+        ...(dubcapGapModel?.integerVars ?? []),
       ];
   if (integerVars.length > 0) {
     lines.push("General");
@@ -3664,7 +3712,10 @@ async function solveUnifiedCraftMissionPlan(options: {
     craftLinkConstraintCount +
     geConstraintCount +
     slotSecondsConstraintCount +
-    tankConstraintCount + dubcapModel.constraints.length + lockedConstraintCount;
+    tankConstraintCount +
+    dubcapModel.constraints.length +
+    (dubcapGapModel?.constraints.length ?? 0) +
+    lockedConstraintCount;
 
   const solveStartedAtMs = Date.now();
   const useExactMipGap = !lpRelaxation && (strictGeObjective || hasGeCostUpperBound);
@@ -3910,6 +3961,22 @@ async function solveUnifiedCraftMissionPlan(options: {
     const launches = missionCounts[action.key] || 0;
     return sum + launches * action.durationSeconds;
   }, 0);
+  const eventAllocation = !lpRelaxation && dubcapModel.groups.length > 0
+    ? readDubcapAllocation(dubcapModel, actions, missionCounts, solution)
+    : null;
+  // The launches the solve puts before an anchored event move onto the actions' copies there.
+  const beforeAllocation = eventAllocation && dubcapGapModel
+    ? readDubcapGapAllocation(dubcapGapModel, actions, missionCounts, solution, {
+        eventLaunches: actions.reduce((sum, action) => sum + (action.dubcap ? missionCounts[action.key] || 0 : 0), 0),
+        prepLaunches: dubcapPrep.launches,
+      })
+    : null;
+  for (const [key, launches] of Object.entries(beforeAllocation?.moved ?? {})) {
+    const copy = dubcapGapModel!.copyOf.get(key)!;
+    missionCounts[key] -= launches;
+    if (missionCounts[key] <= 0) delete missionCounts[key];
+    missionCounts[copy] = (missionCounts[copy] || 0) + launches;
+  }
 
   return {
     crafts,
@@ -3930,8 +3997,8 @@ async function solveUnifiedCraftMissionPlan(options: {
         itemKeys.reduce((sum, key) => sum + ((demandByItem.get(key) || 0) > 0 ? remainingDemand[key] / demandByItem.get(key)! : 0), 0) +
         craftModels.reduce((sum, model) => sum + (model.craftFloor > 0 ? Math.max(0, model.craftFloor - (crafts[model.itemKey] || 0)) / model.craftFloor : 0), 0),
     } : {}),
-    ...(!lpRelaxation && dubcapModel.groups.length > 0 ? {
-      dubcapAllocation: readDubcapAllocation(dubcapModel, actions, missionCounts, solution),
+    ...(eventAllocation ? {
+      dubcapAllocation: { ...eventAllocation, ...(beforeAllocation ? { before: beforeAllocation.lanes } : {}) },
     } : {}),
     ...(tankModel && Number.isFinite(solution.ObjectiveValue as number) ? { objectiveValue: solution.ObjectiveValue as number } : {}),
   };
@@ -4311,19 +4378,38 @@ function addDubcapActions(
     // Every slot is busy (or the player asleep) until the live event ends.
     return actions;
   }
-  const eventActions = actions.filter((action) => !eligibleOptions || eligibleOptions.has(action.optionKey)).flatMap((action) => {
+  const eligible = actions.filter((action) => !eligibleOptions || eligibleOptions.has(action.optionKey));
+  // A copy credits its launches to the leveling phases they can reach: as many as `room` launches
+  // get through. Off a chain, copies get an option of their own.
+  const phaseKeysFor = (action: MissionAction, room: number, ownKey: string): string[] => {
     const chain = chains.find((entry) => entry.chain.includes(action.optionKey));
-    const phaseKeys: string[] = [];
-    if (chain) {
-      const limit = [0, 1, 2].reduce((sum, lane) => sum + dubcapLaneRoom(window, lane, action.durationSeconds), 0);
-      let previousLaunches = 0;
-      for (let index = chain.chain.indexOf(action.optionKey); index < chain.chain.length && previousLaunches < limit; index += 1) {
-        phaseKeys.push(chain.chain[index]);
-        previousLaunches += chain.caps[index] - (prepCounts[chain.chain[index]]?.launches || 0);
-      }
-    } else {
-      phaseKeys.push(`${action.optionKey}|dubcap`);
+    if (!chain) {
+      return [ownKey];
     }
+    const phaseKeys: string[] = [];
+    let previousLaunches = 0;
+    for (let index = chain.chain.indexOf(action.optionKey); index < chain.chain.length && previousLaunches < room; index += 1) {
+      phaseKeys.push(chain.chain[index]);
+      previousLaunches += chain.caps[index] - (prepCounts[chain.chain[index]]?.launches || 0);
+    }
+    return phaseKeys;
+  };
+  // Before an anchored event: ordinary drops, in the time its slots have before it starts.
+  const gap = window.gap;
+  const beforeActions = gap
+    ? eligible.flatMap((action) => {
+        const room = [0, 1, 2].reduce((sum, lane) => sum + dubcapGapRoom(gap, lane, action.durationSeconds), 0);
+        if (room <= 0) {
+          return [];
+        }
+        return phaseKeysFor(action, room, `${action.optionKey}|before`).map((optionKey): MissionAction => ({
+          ...action, key: `${action.key}|before|${optionKey}`, optionKey, beforeDubcap: true, beforeDubcapOf: action.key, dubcapWindow: window,
+        }));
+      })
+    : [];
+  const eventActions = eligible.flatMap((action) => {
+    const room = [0, 1, 2].reduce((sum, lane) => sum + dubcapLaneRoom(window, lane, action.durationSeconds), 0);
+    const phaseKeys = phaseKeysFor(action, room, `${action.optionKey}|dubcap`);
     return phaseKeys.map((optionKey) => ({
       ...action, key: `${action.key}|dubcap|${optionKey}`, optionKey, dubcap: true, dubcapOf: action.key, dubcapWindow: window,
       // The XP phase credits the launch once. Its drops still use only the
@@ -4334,7 +4420,7 @@ function addDubcapActions(
       ),
     }));
   });
-  return [...actions, ...eventActions];
+  return [...actions, ...eventActions, ...beforeActions];
 }
 
 /**
@@ -4350,9 +4436,11 @@ function foldDubcapCopies(
   const firstCopy = new Map<string, string>();
   const canonical = new Map<string, string>();
   for (const action of actions) {
-    if (action.dubcapOf) {
-      const first = firstCopy.get(action.dubcapOf) ?? action.key;
-      firstCopy.set(action.dubcapOf, first);
+    // Copies before the event fold the same way, apart from the event's.
+    const of = action.dubcapOf ? `${action.dubcapOf}|dubcap` : action.beforeDubcapOf ? `${action.beforeDubcapOf}|before` : null;
+    if (of) {
+      const first = firstCopy.get(of) ?? action.key;
+      firstCopy.set(of, first);
       canonical.set(action.key, first);
     }
   }
@@ -4368,6 +4456,13 @@ function foldDubcapCopies(
       lanes: allocation.lanes.map((lane) =>
         mergeDubcapRuns(lane.map((block) => ({ ...block, actionKey: keyOf(block.actionKey) })), (block) => block.actionKey)
       ),
+      ...(allocation.before
+        ? {
+            before: allocation.before.map((lane) =>
+              mergeDubcapRuns(lane.map((block) => ({ ...block, actionKey: keyOf(block.actionKey) })), (block) => block.actionKey)
+            ),
+          }
+        : {}),
     },
   };
 }
@@ -4405,6 +4500,7 @@ function buildMissionRows(
         durationSeconds: action.durationSeconds,
         expectedYields,
         ...(action.dubcap ? { dubcap: true } : {}),
+        ...(action.beforeDubcap ? { beforeDubcap: true } : {}),
       };
       return { row, actionKey: key };
     })
@@ -4490,7 +4586,8 @@ function buildVirtueTankUnits(options: {
     const optionKey = actionByKey.get(actionKeyByRowKey.get(row.rowKey) || "")?.optionKey;
     // Locked launches go first, then the prep steps' (they're of the same
     // ship, so their leveling counts either way).
-    const lockedLaunches = lockedLaunchesFirst && !row.dubcap ? Math.min(row.launches, row.lockedLaunches || 0) : 0;
+    const lockedLaunches =
+      lockedLaunchesFirst && !row.dubcap && !row.beforeDubcap ? Math.min(row.launches, row.lockedLaunches || 0) : 0;
     if (lockedLaunches > 0) {
       prepUnits.push({
         ...unitBase,
@@ -4502,7 +4599,9 @@ function buildVirtueTankUnits(options: {
       });
     }
     const prepLaunches =
-      optionKey && !row.dubcap ? Math.min(row.launches - lockedLaunches, prepLaunchesLeft.get(optionKey) || 0) : 0;
+      optionKey && !row.dubcap && !row.beforeDubcap
+        ? Math.min(row.launches - lockedLaunches, prepLaunchesLeft.get(optionKey) || 0)
+        : 0;
     if (optionKey && prepLaunches > 0) {
       prepLaunchesLeft.set(optionKey, (prepLaunchesLeft.get(optionKey) || 0) - prepLaunches);
       prepUnits.push({
@@ -4608,23 +4707,30 @@ function buildDubcapUnits(
 ): DubcapUnits {
   const actionByUnit = new Map(units.map((unit) => [unit.id, actionKeyByRowKey.get(unit.missionRowKey || "")]));
   const eventKeys = new Set(allocation.lanes.flatMap((lane) => lane.map((block) => block.actionKey)));
-  const ordinary = units.filter((unit) => !eventKeys.has(actionByUnit.get(unit.id) || ""));
+  const beforeKeys = new Set((allocation.before ?? []).flatMap((lane) => lane.map((block) => block.actionKey)));
+  const ordinary = units.filter((unit) => !eventKeys.has(actionByUnit.get(unit.id) || "") && !beforeKeys.has(actionByUnit.get(unit.id) || ""));
   const eventUnits: VirtueTankPlanUnit[] = [];
   const eventRunIds = new Map<string, string>();
-  const lanes = allocation.lanes.map((lane, laneIndex) => lane.flatMap((block, blockIndex) => {
-    const base = units.find((unit) => !unit.isPrep && actionByUnit.get(unit.id) === block.actionKey);
-    if (!base) throw new Error("Dubcap timeline has no matching mission row.");
-    const split = splitForTanks && getVirtueFuelPerLaunch(base.ship, base.durationType) > 0;
-    const count = split ? block.launches : 1;
-    return Array.from({ length: count }, (_, index) => {
-      const launches = split ? 1 : block.launches;
-      const startSeconds = block.startSeconds + (split ? index * base.durationSeconds : 0);
-      const id = `${base.id}|event|${laneIndex}|${blockIndex}|${index}`;
-      eventUnits.push({ ...base, id, launches, launchOrder: startSeconds });
-      eventRunIds.set(id, `${base.id}|event`);
-      return { actionKey: id, launches, startSeconds, endSeconds: startSeconds + launches * base.durationSeconds };
-    });
-  }));
+  // Blocks become units in time order (`launchOrder` from the event's zero), one per launch when
+  // packing needs it: a run's launches can come from different tanks.
+  const timedUnits = (blocks: DubcapAllocationBlock[][], kind: "event" | "before", zeroSeconds: number) =>
+    blocks.map((lane, laneIndex) => lane.flatMap((block, blockIndex) => {
+      const base = units.find((unit) => !unit.isPrep && actionByUnit.get(unit.id) === block.actionKey);
+      if (!base) throw new Error("Dubcap timeline has no matching mission row.");
+      const split = splitForTanks && getVirtueFuelPerLaunch(base.ship, base.durationType) > 0;
+      const count = split ? block.launches : 1;
+      return Array.from({ length: count }, (_, index) => {
+        const launches = split ? 1 : block.launches;
+        const startSeconds = block.startSeconds + (split ? index * base.durationSeconds : 0);
+        const id = `${base.id}|${kind}|${laneIndex}|${blockIndex}|${index}`;
+        eventUnits.push({ ...base, id, launches, launchOrder: startSeconds - zeroSeconds });
+        eventRunIds.set(id, kind === "event" ? `${base.id}|event` : base.id);
+        return { actionKey: id, launches, startSeconds, endSeconds: startSeconds + launches * base.durationSeconds };
+      });
+    }));
+  const lanes = timedUnits(allocation.lanes, "event", 0);
+  // Sends before an anchored event are timed from the plan's start, so they go ahead of the event's.
+  const before = allocation.before ? timedUnits(allocation.before, "before", allocation.window?.zeroSeconds ?? 0) : undefined;
   // The partly fueled ship opens its slot (the window's lane starts leave room for it).
   const fueling = allocation.window?.fueling;
   const fuelingUnit = fueling ? units.find((unit) => unit.preFueled !== undefined) : undefined;
@@ -4633,7 +4739,7 @@ function buildDubcapUnits(
       actionKey: fuelingUnit.id, launches: 1, startSeconds: fueling.startSeconds, endSeconds: fueling.endSeconds,
     });
   }
-  return { units: [...ordinary, ...eventUnits], allocation: { ...allocation, lanes }, eventRunIds };
+  return { units: [...ordinary, ...eventUnits], allocation: { ...allocation, lanes, ...(before ? { before } : {}) }, eventRunIds };
 }
 
 /**
@@ -4733,24 +4839,37 @@ function finishDubcapSchedule(
   // fueled ship when it opens the event (a prep unit in a live one, which
   // launches before any prep).
   const eventIds = new Set(event.allocation.lanes.flatMap((lane) => lane.map((block) => block.actionKey)));
-  const inEvent = (unit: VirtueTankPlanUnit) => eventIds.has(unit.id) || unit.launchOrder !== undefined;
+  // Sends before an anchored event: timed like its launches, from the plan's start.
+  const before = event.allocation.before ?? [[], [], []];
+  const beforeIds = new Set(before.flatMap((lane) => lane.map((block) => block.actionKey)));
+  const inEvent = (unit: VirtueTankPlanUnit) =>
+    eventIds.has(unit.id) || (unit.launchOrder !== undefined && !beforeIds.has(unit.id));
   const prepEntries = entries.filter((entry) => entry.isPrep && !eventIds.has(keyToUnit.get(entry.id)!.unit.id));
   const fueling = window.live ? window.fueling : undefined;
   const prepInAir = fueling
     ? [0, 1, 2].map((lane) => (lane === fueling.lane ? fueling.endSeconds : inAirLaneFreeSeconds[lane] || 0))
     : inAirLaneFreeSeconds;
   const prep = scheduleDubcapPrep(prepEntries, prepInAir, awake);
-  // A live event is under way: its slots open as their ships return (the
-  // solve's lane starts, from the same prep), not after all of them.
-  if (window.live && prep.lanes.some((lane, index) => (lane.at(-1)?.endSeconds ?? 0) > (window.laneStartSeconds[index] || 0) + 1e-6)) {
-    throw new Error("Prep would overlap the live dubcap's launches.");
+  // A live event is under way, and an anchored one starts at its time: their slots open as their
+  // ships return (the solve's lane starts, from the same prep), not after all of them.
+  const laneOpens = (index: number) => (window.anchored ? window.zeroSeconds ?? 0 : 0) + (window.laneStartSeconds[index] || 0);
+  if ((window.live || window.anchored) && prep.lanes.some((lane, index) => (lane.at(-1)?.endSeconds ?? 0) > laneOpens(index) + 1e-6)) {
+    throw new Error("Prep would overlap the dubcap's launches.");
   }
-  // A fresh event planned around sleep starts when its window says (no earlier than prep is back).
-  const startSeconds = window.live ? 0 : Math.max(prep.makespanSeconds, window.zeroSeconds ?? 0);
+  if (before.some((lane, index) => lane.some((block) => block.startSeconds < (prep.lanes[index].at(-1)?.endSeconds ?? 0) - 1e-6))) {
+    throw new Error("A send before the dubcap would overlap prep.");
+  }
+  // A fresh event planned around sleep starts when its window says (no earlier than prep is back); an
+  // anchored one at its expected start.
+  const startSeconds = window.live
+    ? 0
+    : window.anchored
+      ? window.zeroSeconds ?? 0
+      : Math.max(prep.makespanSeconds, window.zeroSeconds ?? 0);
   const eventTank = new Map<string, number>();
   for (const entry of pack?.launchOrder ?? []) {
     const unit = unitById.get(entry.unitId);
-    if (unit && inEvent(unit)) {
+    if (unit && (inEvent(unit) || beforeIds.has(unit.id))) {
       eventTank.set(entry.unitId, entry.tankIndex);
     }
   }
@@ -4760,6 +4879,17 @@ function finishDubcapSchedule(
     key: unit.id, durationSeconds: unit.durationSeconds, launches: unit.launches,
     shape: `${unit.ship}|${unit.durationType}`, level: unit.level,
   })), startSeconds, Boolean(pack));
+  // A plan with nothing at or after an anchored event is done once its sends before it (and its prep
+  // and ships in the air) are back.
+  const idleEvent = window.anchored && ordinary.length === 0 && event.allocation.lanes.every((lane) => lane.length === 0);
+  const makespanSeconds = idleEvent
+    ? Math.max(
+        0,
+        ...inAirLaneFreeSeconds.map((seconds) => seconds || 0),
+        ...prep.lanes.flat().map((block) => block.endSeconds),
+        ...before.flat().map((block) => block.endSeconds)
+      )
+    : full.makespanSeconds;
   const lanes = event.allocation.lanes.map((lane) => lane.map((block) => {
     const unit = unitById.get(block.actionKey)!;
     return {
@@ -4773,13 +4903,14 @@ function finishDubcapSchedule(
   }));
   // A live event's partly fueled ship flies before the prep in its slot.
   const byStart = <T extends { startSeconds: number }>(blocks: T[]) => blocks.slice().sort((a, b) => a.startSeconds - b.startSeconds);
-  const fullLanes = full.lanes.map((lane, index) => byStart([...prep.lanes[index], ...lane]).map((block) => {
+  const fullLanes = full.lanes.map((lane, index) => byStart([...prep.lanes[index], ...before[index], ...lane]).map((block) => {
     const mapped = keyToUnit.get(block.actionKey);
     const unit = mapped?.unit ?? unitById.get(block.actionKey)!;
     return {
       missionRowKey: unit.missionRowKey, ship: unit.ship, durationType: unit.durationType,
       level: unit.level, targetAfxId: unit.targetAfxId, isPrep: Boolean(unit.isPrep) && !unit.locked && !inEvent(unit),
       dubcap: inEvent(unit), ...(unit.preFueled !== undefined ? { fueling: true } : {}), ...(unit.locked ? { locked: true } : {}),
+      ...(beforeIds.has(unit.id) ? { beforeDubcap: true } : {}),
       launches: block.launches,
       startSeconds: block.startSeconds, endSeconds: block.endSeconds,
       ...(pack ? { tankIndex: mapped?.tankIndex ?? eventTank.get(unit.id) ?? 0 } : {}),
@@ -4794,7 +4925,9 @@ function finishDubcapSchedule(
         launches: block.launches, startSeconds: block.startSeconds, endSeconds: block.endSeconds,
       };
     };
-    const scheduleLanes = full.lanes.map((lane, index) => byStart([...prep.lanes[index].map(toTankBlock), ...lane.map(toTankBlock)]));
+    const scheduleLanes = full.lanes.map((lane, index) =>
+      byStart([...prep.lanes[index].map(toTankBlock), ...before[index].map(toTankBlock), ...lane.map(toTankBlock)])
+    );
     const chronological = scheduleLanes.flat().sort((a, b) => a.startSeconds - b.startSeconds || a.tankIndex - b.tankIndex);
     let lastFuelTank = 0;
     const counts: Record<string, number> = {};
@@ -4814,20 +4947,22 @@ function finishDubcapSchedule(
       tank.launches = pack.launchOrder.filter((entry) => entry.tankIndex === tank.index)
         .map(({ unitId, launches }) => ({ unitId, launches }));
     }
-    pack.schedule = { lanes: scheduleLanes, makespanSeconds: full.makespanSeconds };
+    pack.schedule = { lanes: scheduleLanes, makespanSeconds };
   }
   return {
     windowSeconds: window.windowSeconds, launchMarginSeconds: DUBCAP_LAUNCH_MARGIN_SECONDS,
     multiplier: window.multiplier, live: window.live,
     startSeconds, launches: lanes.flat().reduce((sum, block) => sum + block.launches, 0),
-    makespanSeconds: full.makespanSeconds,
-    // A live event's in-air ships are part of its timing, so its plan is timed as is.
-    missionSeconds: window.live
-      ? full.makespanSeconds
+    ...(window.gap ? { beforeEndSeconds: window.gap.endSeconds } : {}),
+    makespanSeconds,
+    // A live event's in-air ships are part of its timing, as is the time to an anchored one's start,
+    // so their plans are timed as is.
+    missionSeconds: window.live || window.anchored
+      ? makespanSeconds
       : full.makespanSeconds - startSeconds + scheduleDubcapPrep(prepEntries).makespanSeconds,
     lanes: lanes.map((lane) => mergeDubcapRuns(lane, (block) => `${block.missionRowKey}|${block.tankIndex}`)),
     fullLanes: fullLanes.map((lane) => mergeDubcapRuns(lane, (block) =>
-      `${block.missionRowKey ?? `${block.ship}|${block.durationType}|${block.level}`}|${block.isPrep}|${block.dubcap}|${Boolean(block.locked)}|${block.tankIndex}`)),
+      `${block.missionRowKey ?? `${block.ship}|${block.durationType}|${block.level}`}|${block.isPrep}|${block.dubcap}|${Boolean(block.locked)}|${Boolean(block.beforeDubcap)}|${block.tankIndex}`)),
   };
 }
 
@@ -7004,10 +7139,14 @@ function fuelingDubcapEvent(
     : null;
 }
 
-/** A dubcap planned around the player's sleep (PlannerOptions.dubcapSleep). */
-type DubcapSleepPlan = {
-  calendar: SendCalendar;
-  sleep: SleepWindow;
+/**
+ * A dubcap's timing (PlannerOptions.dubcapSleep, dubcapStartSeconds): the
+ * player's nights, and a fresh event's expected start.
+ */
+type DubcapTiming = {
+  /** With sleep hours: when the player can send, and their nights. */
+  calendar?: SendCalendar;
+  sleep?: SleepWindow;
   /** A fresh event's expected start, from the plan's start. */
   eventStartSeconds?: number;
   /** Ordinary locked launches, which fly ahead of a fresh event as prep does. */
@@ -7020,41 +7159,73 @@ type DubcapSleepPlan = {
  * flies in the event, takes the first free slot at the event's zero (fresh)
  * or as soon as that slot frees (live); prep goes around it.
  *
- * With sleep hours, the window carries the player's nights from its zero, and
- * prep and the partly fueled ship wait for the morning too. A fresh event
- * starts at its expected start when there is one, otherwise once prep and
- * in-air ships are back and the player is up (`zeroSeconds`).
+ * A fresh event with an expected start is anchored there: slots still busy
+ * then (in-air ships, prep) join it late, and the time each slot has before
+ * it is the window's `gap`, for sends back DUBCAP_BEFORE_MARGIN_SECONDS
+ * before it starts. Without one, it starts once prep and in-air ships are
+ * back.
+ *
+ * With sleep hours, the window carries the player's nights from its zero (and
+ * the gap's, from the plan's start), and prep and the partly fueled ship wait
+ * for the morning too: an event without an expected start begins once the
+ * player is up (`zeroSeconds`).
  */
 function dubcapWindowFor(
   liveDubcap: PlayerProfile["liveDubcap"],
   prepSteps: PrepProgressionStep[],
   fuelingLaunch: VirtueFuelingLaunch | undefined,
   inAirLaneFreeSeconds: number[],
-  sleep?: DubcapSleepPlan
+  timing?: DubcapTiming
 ): DubcapWindow {
   const fuelingInEvent = fuelingLaunch?.dubcap ? fuelingLaunch : undefined;
-  const awake = sleep?.calendar.awake;
+  const calendar = timing?.calendar;
+  const awake = calendar?.awake;
   const aroundSleep = (window: DubcapWindow, zeroSeconds: number): DubcapWindow =>
-    sleep
+    calendar
       ? {
           ...window,
-          nights: sleep.calendar.nights(zeroSeconds, zeroSeconds + window.windowSeconds).map((night) => ({
+          nights: calendar.nights(zeroSeconds, zeroSeconds + window.windowSeconds).map((night) => ({
             fromSeconds: night.fromSeconds - zeroSeconds,
             toSeconds: night.toSeconds - zeroSeconds,
           })),
         }
       : window;
-  if (!liveDubcapWindow(liveDubcap)) {
-    let zeroSeconds = 0;
-    if (sleep) {
-      zeroSeconds =
-        sleep.eventStartSeconds ??
-        sleep.calendar.awake(
-          scheduleDubcapPrep([...sleep.lockedFirst, ...dubcapPrepUnits(prepSteps, fuelingLaunch)], inAirLaneFreeSeconds, awake)
-            .makespanSeconds
-        );
+  if (!liveDubcapWindow(liveDubcap) && timing?.eventStartSeconds !== undefined) {
+    const zeroSeconds = timing.eventStartSeconds;
+    // When each slot is free: its ship in the air and every prep launch back (the event's drops,
+    // and those of the sends before it, are at post-prep stars).
+    const free = liveDubcapLaneStarts(
+      [...timing.lockedFirst, ...dubcapPrepUnits(prepSteps, fuelingLaunch)], inAirLaneFreeSeconds, awake
+    );
+    const laneStartSeconds = free.map((seconds) => Math.max(0, seconds - zeroSeconds));
+    let fueling: DubcapWindow["fueling"];
+    if (fuelingInEvent) {
+      const lane = earliestFreeLane(laneStartSeconds);
+      const startSeconds = awake ? awake(zeroSeconds + laneStartSeconds[lane]) - zeroSeconds : laneStartSeconds[lane];
+      const endSeconds = startSeconds + fuelingInEvent.durationSeconds;
+      laneStartSeconds[lane] = endSeconds;
+      fueling = { lane, startSeconds, endSeconds };
     }
-    const fresh: DubcapWindow = sleep && sleep.eventStartSeconds === undefined ? { ...FRESH_DUBCAP_WINDOW, zeroSeconds } : FRESH_DUBCAP_WINDOW;
+    const endSeconds = zeroSeconds - DUBCAP_BEFORE_MARGIN_SECONDS;
+    const gap: DubcapGap | undefined = free.some((seconds) => seconds < endSeconds)
+      ? { endSeconds, laneStartSeconds: free, ...(calendar ? { nights: calendar.nights(0, endSeconds) } : {}) }
+      : undefined;
+    return aroundSleep(
+      {
+        ...FRESH_DUBCAP_WINDOW, anchored: true, zeroSeconds, laneStartSeconds,
+        ...(fueling ? { fueling } : {}), ...(gap ? { gap } : {}),
+      },
+      zeroSeconds
+    );
+  }
+  if (!liveDubcapWindow(liveDubcap)) {
+    const zeroSeconds = calendar
+      ? calendar.awake(
+          scheduleDubcapPrep([...timing!.lockedFirst, ...dubcapPrepUnits(prepSteps, fuelingLaunch)], inAirLaneFreeSeconds, awake)
+            .makespanSeconds
+        )
+      : 0;
+    const fresh: DubcapWindow = calendar ? { ...FRESH_DUBCAP_WINDOW, zeroSeconds } : FRESH_DUBCAP_WINDOW;
     if (!fuelingInEvent) return aroundSleep(fresh, zeroSeconds);
     const startSeconds = awake ? awake(zeroSeconds) - zeroSeconds : 0;
     const endSeconds = startSeconds + fuelingInEvent.durationSeconds;
@@ -7084,18 +7255,28 @@ function dubcapWindowFor(
 }
 
 /**
- * The player's nights for a dubcap plan (PlannerOptions.dubcapSleep), or
- * undefined without sleep hours. A pinned start only applies to a fresh event.
+ * A dubcap plan's timing: the player's nights (PlannerOptions.dubcapSleep)
+ * and a fresh event's expected start (dubcapStartSeconds, or the sleep
+ * clock's eventStartMs from callers before it), or undefined with neither.
+ * An expected start only applies to a fresh event.
  */
-function dubcapSleepPlan(
+function dubcapTimingPlan(
   plannerOptions: PlannerOptions,
   profile: PlayerProfile,
   lockedGroups: LockedLaunchGroup[],
   lockedLaunchesFirst: boolean
-): DubcapSleepPlan | undefined {
+): DubcapTiming | undefined {
   const clock = plannerOptions.dubcapSleep;
-  const calendar = clock ? sendCalendar(clock, DUBCAP_BED_MARGIN_SECONDS) : null;
-  if (!clock || !calendar || !clock.sleep) {
+  const calendar = clock?.sleep ? sendCalendar(clock, DUBCAP_BED_MARGIN_SECONDS) : null;
+  const fresh = !liveDubcapWindow(profile.liveDubcap);
+  const eventStartSeconds = !fresh
+    ? undefined
+    : plannerOptions.dubcapStartSeconds !== undefined && Number.isFinite(plannerOptions.dubcapStartSeconds)
+      ? Math.max(0, plannerOptions.dubcapStartSeconds)
+      : calendar && clock?.eventStartMs != null
+        ? Math.max(0, (clock.eventStartMs - clock.startMs) / 1000)
+        : undefined;
+  if (!calendar && eventStartSeconds === undefined) {
     return undefined;
   }
   const lockedFirst = lockedLaunchesFirst
@@ -7110,11 +7291,8 @@ function dubcapSleepPlan(
       })
     : [];
   return {
-    calendar,
-    sleep: clock.sleep,
-    ...(clock.eventStartMs != null && !liveDubcapWindow(profile.liveDubcap)
-      ? { eventStartSeconds: Math.max(0, (clock.eventStartMs - clock.startMs) / 1000) }
-      : {}),
+    ...(calendar && clock?.sleep ? { calendar, sleep: clock.sleep } : {}),
+    ...(eventStartSeconds !== undefined ? { eventStartSeconds } : {}),
     lockedFirst,
   };
 }
@@ -8241,7 +8419,7 @@ async function planForNewLaunches(
   const sleepClock = plannerOptions.sleepClock;
   const deadlineSleep =
     finishWithinSeconds !== undefined && sleepClock && !plannerOptions.includeDubcap ? sleepDeadlineCounter(sleepClock) : null;
-  const dubcapSleep = plannerOptions.includeDubcap ? dubcapSleepPlan(plannerOptions, profile, lockedGroups, lockedLaunchesFirst) : undefined;
+  const dubcapTiming = plannerOptions.includeDubcap ? dubcapTimingPlan(plannerOptions, profile, lockedGroups, lockedLaunchesFirst) : undefined;
   const lockedSolve: LockedLaunchSolveOptions | undefined = hasLocks
     ? {
         groups: lockedGroups,
@@ -8258,7 +8436,7 @@ async function planForNewLaunches(
   // so this holds for any plan.
   if (plannerOptions.includeDubcap) {
     const window = dubcapWindowFor(
-      profile.liveDubcap, [], tankRun?.fuelingLaunch, tankRun?.inAirLaneFreeSeconds ?? inAirLaneFreeSeconds, dubcapSleep
+      profile.liveDubcap, [], tankRun?.fuelingLaunch, tankRun?.inAirLaneFreeSeconds ?? inAirLaneFreeSeconds, dubcapTiming
     );
     for (const group of lockedGroups.filter((entry) => entry.dubcap)) {
       const seconds = profile.missionOptions.find(
@@ -8546,12 +8724,13 @@ async function planForNewLaunches(
     `finish:${finishWithinSeconds ?? "none"}:${maxLaunches ?? "any"}`,
     `sleep:${deadlineSleep && sleepClock?.sleep ? `${sleepClock.startMs}:${sleepClock.sleep.bedMinutes}-${sleepClock.sleep.wakeMinutes}:${sleepClock.awakeForSeconds ?? 0}` : "none"}`,
     `dubcapSleep:${
-      dubcapSleep
-        ? `${plannerOptions.dubcapSleep!.startMs}:${dubcapSleep.sleep.bedMinutes}-${dubcapSleep.sleep.wakeMinutes}:${
+      dubcapTiming?.sleep
+        ? `${plannerOptions.dubcapSleep!.startMs}:${dubcapTiming.sleep.bedMinutes}-${dubcapTiming.sleep.wakeMinutes}:${
             plannerOptions.dubcapSleep!.awakeForSeconds ?? 0
-          }:${dubcapSleep.eventStartSeconds ?? "ready"}`
+          }:${dubcapTiming.eventStartSeconds ?? "ready"}`
         : "none"
     }`,
+    `dubcapStart:${dubcapTiming?.eventStartSeconds !== undefined ? Math.round(dubcapTiming.eventStartSeconds) : "ready"}`,
     `tank:${
       tankRun
         ? [
@@ -8888,7 +9067,7 @@ async function planForNewLaunches(
       }
       if (plannerOptions.includeDubcap) {
         const window = dubcapWindowFor(
-          profile.liveDubcap, candidate.prepSteps, tankRun?.fuelingLaunch, tankRun?.inAirLaneFreeSeconds ?? inAirLaneFreeSeconds, dubcapSleep
+          profile.liveDubcap, candidate.prepSteps, tankRun?.fuelingLaunch, tankRun?.inAirLaneFreeSeconds ?? inAirLaneFreeSeconds, dubcapTiming
         );
         candidateActions = addDubcapActions(candidateActions, finalOptionKeys, phased.phaseChains, requiredMissionLaunches, window);
       }
@@ -9037,7 +9216,7 @@ async function planForNewLaunches(
         buildDubcapUnits(units, unified.dubcapAllocation, keys, false),
         tankRun?.inAirLaneFreeSeconds ?? inAirLaneFreeSeconds,
         undefined,
-        dubcapSleep?.calendar.awake
+        dubcapTiming?.calendar?.awake
       ).makespanSeconds;
     };
     // Tank mode scores a plan as mission time plus its shifts and launches:
@@ -10883,7 +11062,7 @@ async function planForNewLaunches(
       shown.allocation ?? {
         lanes: [[], [], []],
         window: dubcapWindowFor(
-          profile.liveDubcap, outputPrepSteps, tankRun?.fuelingLaunch, tankRun?.inAirLaneFreeSeconds ?? inAirLaneFreeSeconds, dubcapSleep
+          profile.liveDubcap, outputPrepSteps, tankRun?.fuelingLaunch, tankRun?.inAirLaneFreeSeconds ?? inAirLaneFreeSeconds, dubcapTiming
         ),
       },
       actionKeyByRowKey,
@@ -10914,7 +11093,7 @@ async function planForNewLaunches(
           tankRun.report.inconclusive = true;
           throw new Error("The dubcap launches could not be packed into fuel tanks.");
         }
-        dubcap = finishDubcapSchedule(eventUnits, tankRun.inAirLaneFreeSeconds, pack, dubcapSleep?.calendar.awake);
+        dubcap = finishDubcapSchedule(eventUnits, tankRun.inAirLaneFreeSeconds, pack, dubcapTiming?.calendar?.awake);
         units = collapseDubcapUnits(eventUnits, pack);
       }
       virtueTanks = {
@@ -10936,10 +11115,10 @@ async function planForNewLaunches(
         );
       }
     } else if (eventUnits) {
-      dubcap = finishDubcapSchedule(eventUnits, inAirLaneFreeSeconds, undefined, dubcapSleep?.calendar.awake);
+      dubcap = finishDubcapSchedule(eventUnits, inAirLaneFreeSeconds, undefined, dubcapTiming?.calendar?.awake);
     }
-    if (dubcap && dubcapSleep) {
-      dubcap.sleep = { bedMinutes: dubcapSleep.sleep.bedMinutes, wakeMinutes: dubcapSleep.sleep.wakeMinutes };
+    if (dubcap && dubcapTiming?.sleep) {
+      dubcap.sleep = { bedMinutes: dubcapTiming.sleep.bedMinutes, wakeMinutes: dubcapTiming.sleep.wakeMinutes };
     }
     if (dubcap) {
       notes.push(
@@ -10947,11 +11126,20 @@ async function planForNewLaunches(
           ? `Dubcap: ${dubcap.launches.toLocaleString()} launches with exactly ${dubcap.multiplier}× expected drops in the event running when the plan starts, which ends ${formatDubcapHours(dubcap.windowSeconds)} into the plan. Last launches leave at least ${DUBCAP_LAUNCH_MARGIN_SECONDS / 60} min before it ends. Fuel and ship launch points are unchanged.`
           : `Dubcap: ${dubcap.launches.toLocaleString()} launches with exactly ${dubcap.multiplier}× expected drops in one ${Math.round(dubcap.windowSeconds / 3600)}-hour event. Last launches leave at least ${DUBCAP_LAUNCH_MARGIN_SECONDS / 60} min before the cutoff. Fuel and ship launch points are unchanged.`
       );
+      const anchored = Boolean(eventUnits?.allocation.window?.anchored);
       notes.push(
         dubcap.live
           ? "Each slot joins the event when its in-air ship returns (and after any prep); ordinary farming follows event returns, with leveling credited conservatively."
-          : "The fresh event starts after prep and current in-air missions return. Calendar waiting for the event is excluded; ordinary farming follows event returns, with leveling credited conservatively."
+          : anchored
+            ? `The dubcap starts when you expect it, ${formatDubcapHours(dubcap.startSeconds)} into the plan; a slot still busy then (prep, or a ship in the air) joins it when that's back. Ordinary farming follows event returns, with leveling credited conservatively.`
+            : "The fresh event starts after prep and current in-air missions return. Calendar waiting for the event is excluded; ordinary farming follows event returns, with leveling credited conservatively."
       );
+      const beforeLaunches = dubcap.fullLanes.flat().reduce((sum, block) => sum + (block.beforeDubcap ? block.launches : 0), 0);
+      if (beforeLaunches > 0 && dubcap.beforeEndSeconds !== undefined) {
+        notes.push(
+          `Before the dubcap: ${beforeLaunches.toLocaleString()} launch${beforeLaunches === 1 ? "" : "es"} at normal drops, each back by ${formatDubcapHours(dubcap.beforeEndSeconds)} into the plan, ${DUBCAP_BEFORE_MARGIN_SECONDS / 60} min before it starts.`
+        );
+      }
       if (dubcap.sleep) {
         notes.push(
           `The event's launches leave only while you're up, at least ${DUBCAP_BED_MARGIN_SECONDS / 60} min before bed: a slot that frees up overnight waits for the morning, and the plan fits only what that leaves room for.`

@@ -10,8 +10,23 @@ export const DUBCAP_LAUNCH_MARGIN_SECONDS = 5 * 60;
  */
 export const DUBCAP_BED_MARGIN_SECONDS = 15 * 60;
 
+/**
+ * Sends before a dubcap that starts later (Start: Dubcap start, or a set time
+ * before it) are back at least this long before it starts: the plan's clock
+ * starts a little after the solve, and the player gets a moment to be ready.
+ */
+export const DUBCAP_BEFORE_MARGIN_SECONDS = 15 * 60;
+
 /** A night the player sleeps through, in seconds from an event's zero. */
 export type DubcapNight = { fromSeconds: number; toSeconds: number };
+
+/**
+ * The time before a dubcap that starts later, in seconds from the plan's
+ * start: each slot is free for ordinary sends from `laneStartSeconds` (its
+ * ship in the air and every prep launch back), and each send is back by
+ * `endSeconds`. With sleep hours, sends leave only outside `nights`.
+ */
+export type DubcapGap = { endSeconds: number; laneStartSeconds: number[]; nights?: DubcapNight[] };
 
 /**
  * The event a plan's dubcap launches fly in. A fresh event starts once prep
@@ -37,11 +52,19 @@ export type DubcapWindow = {
    */
   nights?: DubcapNight[];
   /**
-   * A fresh event planned around sleep that starts once the plan is ready
-   * for it: its zero, in seconds from the plan's start (prep and in-air ships
-   * back, and the player up). Absent: it starts as soon as prep is back.
+   * A fresh event's zero, in seconds from the plan's start: its expected
+   * start (`anchored`), or with sleep hours once the plan is ready for it
+   * (prep and in-air ships back, and the player up). Absent: it starts as
+   * soon as prep is back.
    */
   zeroSeconds?: number;
+  /**
+   * A fresh event pinned to its expected start (`zeroSeconds`): slots still
+   * busy then (in-air ships, prep) join it late, by `laneStartSeconds`.
+   */
+  anchored?: boolean;
+  /** Before an anchored event: the time its slots have for ordinary sends. */
+  gap?: DubcapGap;
 };
 
 export const FRESH_DUBCAP_WINDOW: DubcapWindow = {
@@ -81,9 +104,14 @@ export function dubcapLaneSpans(window: DubcapWindow, lane: number): Array<[numb
   return spans;
 }
 
+/** Whether a launch leaving at `seconds` leaves outside `nights` (on the same clock). */
+function outsideNights(nights: DubcapNight[] | undefined, seconds: number): boolean {
+  return !(nights ?? []).some((night) => seconds >= night.fromSeconds - 1e-6 && seconds < night.toSeconds - 1e-6);
+}
+
 /** Whether a launch leaving at `seconds` (from the window's zero) leaves while the player is up. */
 function leavesAwake(window: DubcapWindow, seconds: number): boolean {
-  return !(window.nights ?? []).some((night) => seconds >= night.fromSeconds - 1e-6 && seconds < night.toSeconds - 1e-6);
+  return outsideNights(window.nights, seconds);
 }
 
 /**
@@ -99,6 +127,51 @@ export function dubcapLaneRoom(window: DubcapWindow, lane: number, durationSecon
   let free = -Infinity;
   for (const [from, to] of dubcapLaneSpans(window, lane)) {
     for (let at = Math.max(free, from); at <= to + 1e-6; at += durationSeconds) {
+      count += 1;
+      free = at + durationSeconds;
+    }
+  }
+  return count;
+}
+
+/**
+ * When a slot's sends before the event can leave, in seconds from the plan's
+ * start: from when the slot is free until the sends must be back, outside the
+ * player's nights. Each span is [from, to], `to` the latest a send may leave
+ * (a second before a night, or the gap's end); every send is back by the end.
+ */
+export function dubcapGapSpans(gap: DubcapGap, lane: number): Array<[number, number]> {
+  const end = gap.endSeconds;
+  let cursor = Math.max(0, gap.laneStartSeconds[lane] || 0);
+  if (cursor >= end) {
+    return [];
+  }
+  const spans: Array<[number, number]> = [];
+  const nights = (gap.nights ?? []).slice().sort((a, b) => a.fromSeconds - b.fromSeconds);
+  for (const night of nights) {
+    if (night.toSeconds <= cursor) continue;
+    if (night.fromSeconds >= end) break;
+    if (night.fromSeconds - 1 >= cursor) spans.push([cursor, night.fromSeconds - 1]);
+    cursor = Math.max(cursor, night.toSeconds);
+    if (cursor >= end) return spans;
+  }
+  spans.push([cursor, end]);
+  return spans;
+}
+
+/**
+ * How many sends of one length a slot fits before the event: back to back
+ * from when it's free, each back by the gap's end, one that would land
+ * overnight waiting for the morning before the next.
+ */
+export function dubcapGapRoom(gap: DubcapGap, lane: number, durationSeconds: number): number {
+  if (!(durationSeconds > 0)) {
+    return 0;
+  }
+  let count = 0;
+  let free = -Infinity;
+  for (const [from, to] of dubcapGapSpans(gap, lane)) {
+    for (let at = Math.max(free, from); at <= to + 1e-6 && at + durationSeconds <= gap.endSeconds + 1e-6; at += durationSeconds) {
       count += 1;
       free = at + durationSeconds;
     }
@@ -163,7 +236,11 @@ export type DubcapAction = {
   optionKey: string;
   durationSeconds: number;
   dubcap?: boolean;
-  /** Event copies carry their event (the same for every copy in a solve). */
+  /** Copies for the time before an anchored event (DubcapWindow.gap): ordinary drops, back before it starts. */
+  beforeDubcap?: boolean;
+  /** Copies before the event: the action they copy. */
+  beforeDubcapOf?: string;
+  /** Event copies (and the copies before it) carry their event (the same for every copy in a solve). */
   dubcapWindow?: DubcapWindow;
 };
 
@@ -174,7 +251,12 @@ export type DubcapAllocationBlock = {
   endSeconds: number;
 };
 
-export type DubcapAllocation = { lanes: DubcapAllocationBlock[][]; window?: DubcapWindow };
+export type DubcapAllocation = {
+  lanes: DubcapAllocationBlock[][];
+  window?: DubcapWindow;
+  /** Sends before an anchored event, per slot, in seconds from the plan's start. */
+  before?: DubcapAllocationBlock[][];
+};
 
 export type DubcapTimelineBlock = Omit<DubcapAllocationBlock, "actionKey"> & {
   /** Absent for the partly fueled ship, which has no mission row. */
@@ -195,6 +277,8 @@ export type DubcapScheduleBlock = Omit<DubcapTimelineBlock, "missionRowKey" | "t
   dubcap: boolean;
   /** Locked launches flown ahead of the event (isPrep is false for them). */
   locked?: boolean;
+  /** Ordinary sends before an event that starts later, back before it does. */
+  beforeDubcap?: boolean;
 };
 
 export type DubcapPlan = {
@@ -204,8 +288,16 @@ export type DubcapPlan = {
   multiplier: number;
   /** A live event: times are from when the profile was read, and slots open as their ships return. */
   live: boolean;
-  /** Fresh events: from the plan's start until prep and existing in-air missions have returned. Live: 0. */
+  /**
+   * Fresh events: from the plan's start until the event starts (its expected start when it has one,
+   * else once prep and existing in-air missions have returned). Live: 0.
+   */
   startSeconds: number;
+  /**
+   * An event that starts at its expected time with time before it: when the sends before it (in
+   * fullLanes, `beforeDubcap`) have to be back, from the plan's start.
+   */
+  beforeEndSeconds?: number;
   launches: number;
   /** Full plan completion, including prep, this event and subsequent ordinary launches. */
   makespanSeconds: number;
@@ -317,12 +409,14 @@ const DUBCAP_ORDINARY_LAUNCH_BOUND = 100_000;
  * every event lane has returned and the window has closed, so any ordinary
  * launch costs the rest of the window plus its share of three slots. A live
  * event's slots start late by their in-air ships and prep, which shortens
- * their budget.
+ * their budget. Ordinary launches flown before an anchored event (`before`,
+ * buildDubcapGapModel) don't follow it.
  */
 export function buildDubcapModel(
   actions: DubcapAction[],
   missionVars: string[],
-  prep: DubcapPrepLaunches = { launches: 0, seconds: 0 }
+  prep: DubcapPrepLaunches = { launches: 0, seconds: 0 },
+  before: DubcapGapModel["excluded"] = { work: [], launches: [] }
 ): DubcapModel {
   const groupsByOption = new Map<string, number[]>();
   actions.forEach((action, index) => {
@@ -371,22 +465,27 @@ export function buildDubcapModel(
     integerVars.push("dbor");
     // Ordinary work in hours over three slots, and the ordinary launch count;
     // each is what non-event launches add beyond the required prep.
-    const ordinary = actions.flatMap((action, index) => (action.dubcap ? [] : [{ action, variable: missionVars[index] }]));
+    // Sends before an anchored event are back before it starts (buildDubcapGapModel).
+    const ordinary = actions.flatMap((action, index) =>
+      action.dubcap || action.beforeDubcap ? [] : [{ action, variable: missionVars[index] }]
+    );
     const ordinaryWork = ordinary.map(({ action, variable }) => `${action.durationSeconds / (3 * 3600)} ${variable}`);
     const prepWorkHours = prep.seconds / (3 * 3600);
     const minus = (terms: string[]) => terms.map((term) => ` - ${term}`).join("");
+    // What the sends before an anchored event take out of the ordinary work after it.
+    const beforeWork = before.work.map((term) => ` + ${term}`).join("");
     for (let lane = 0; lane < 3; lane += 1) {
       if (!aroundSleep) {
         constraints.push(`  db_time_${lane}: ${groups.map((group) => `${group.seconds / 3600} ${group.prefixes[lane][0]}`).join(" + ")} <= ${Math.max(0, cutoffs[lane]) / 3600}`);
         constraints.push(`  db_last_${lane}: ${groups.map((group) => group.finals[lane][0]).join(" + ")} <= 1`);
         constraints.push(`  db_finish_${lane}: dbmk${minus([...groups.flatMap((group) => [
           `${group.seconds / 3600} ${group.prefixes[lane][0]}`, `${group.seconds / 3600} ${group.finals[lane][0]}`,
-        ]), ...ordinaryWork])} >= ${(window.laneStartSeconds[lane] || 0) / 3600 - prepWorkHours}`);
+        ]), ...ordinaryWork])}${beforeWork} >= ${(window.laneStartSeconds[lane] || 0) / 3600 - prepWorkHours}`);
         continue;
       }
       const laneSpans = spans[lane];
       if (laneSpans.length === 0) {
-        constraints.push(`  db_finish_${lane}: dbmk${minus(ordinaryWork)} >= ${(window.laneStartSeconds[lane] || 0) / 3600 - prepWorkHours}`);
+        constraints.push(`  db_finish_${lane}: dbmk${minus(ordinaryWork)}${beforeWork} >= ${(window.laneStartSeconds[lane] || 0) / 3600 - prepWorkHours}`);
         continue;
       }
       // Hours a span's launches keep the slot: its prefixes, or all of them.
@@ -424,11 +523,11 @@ export function buildDubcapModel(
         }
       });
       const last = laneSpans.length - 1;
-      constraints.push(`  db_finish_${lane}: dbmk - dbs_${lane}_${last}${minus([...work(last, true), ...ordinaryWork])} >= ${-prepWorkHours}`);
+      constraints.push(`  db_finish_${lane}: dbmk - dbs_${lane}_${last}${minus([...work(last, true), ...ordinaryWork])}${beforeWork} >= ${-prepWorkHours}`);
     }
     if (ordinary.length > 0) {
-      constraints.push(`  db_any: ${ordinary.map(({ variable }) => variable).join(" + ")} - ${DUBCAP_ORDINARY_LAUNCH_BOUND} dbor <= ${prep.launches}`);
-      constraints.push(`  db_after: dbmk - ${window.windowSeconds / 3600} dbor${minus(ordinaryWork)} >= ${-prepWorkHours}`);
+      constraints.push(`  db_any: ${ordinary.map(({ variable }) => variable).join(" + ")} - ${DUBCAP_ORDINARY_LAUNCH_BOUND} dbor${minus(before.launches)} <= ${prep.launches}`);
+      constraints.push(`  db_after: dbmk - ${window.windowSeconds / 3600} dbor${minus(ordinaryWork)}${beforeWork} >= ${-prepWorkHours}`);
     }
   }
   return { window, groups, constraints, bounds, integerVars };
@@ -506,6 +605,324 @@ export function readDubcapAllocation(
   return { lanes, window };
 }
 
+type DubcapGapGroup = {
+  /** The ordinary actions of this length whose launches can go before the event (split off them). */
+  indexes: number[];
+  /** Copies of this length with columns of their own (a leveling ship's, crediting later stars). */
+  columns: number[];
+  seconds: number;
+  /** How many launches split off the ordinary ones go before the event, over all slots. */
+  total: string;
+  /** Per slot and span (dubcapGapSpans): sends back before the span ends (without nights, every send). */
+  prefixes: string[][];
+  /** Per slot and span, with nights in the gap: the one send that leaves last in it and may land overnight. */
+  finals: string[][];
+};
+
+export type DubcapGapModel = {
+  gap: DubcapGap;
+  groups: DubcapGapGroup[];
+  constraints: string[];
+  bounds: string[];
+  integerVars: string[];
+  /** Slot hours (over three slots) and launches of the sends before the event, which ordinary farming after it leaves out (buildDubcapModel). */
+  excluded: { work: string[]; launches: string[] };
+  /** Each ordinary action's copy before the event, which its launches there move to. */
+  copyOf: Map<string, string>;
+};
+
+/**
+ * The sends before an anchored event (DubcapWindow.gap), as a share of the
+ * plan's ordinary launches: per slot, how many launches of each length go
+ * before the event (`dgq` over all slots), no more than the plan makes of
+ * that length (of the actions with a copy before it, `copies`). Their drops
+ * and fuel are the ordinary launches'; only their time moves, out of what
+ * follows the event. The copies take no columns of their own: near-duplicate
+ * columns made tank solves far slower. readDubcapGapAllocation moves the
+ * launches onto them. A leveling ship's copies (in `actions`, beforeDubcap)
+ * keep their columns, as its event copies do: one can credit a later leveling
+ * phase than its own, which a share of its ordinary launches can't.
+ *
+ * Each slot's sends go back to back from when it is free and are all back
+ * by the gap's end. With nights in the gap, sends leave only while the player
+ * is up: span by span, as buildDubcapModel packs the event (`dgs` when a
+ * span's first send leaves, `dgu` whether it has any), a span's last send
+ * free to land overnight, and every send back by the end. `dgmk` (hours from
+ * the plan's start) is when the last slot is done with them, for a finish
+ * time.
+ */
+export function buildDubcapGapModel<A extends DubcapAction>(
+  actions: A[],
+  missionVars: string[],
+  copies: A[],
+  eligible: (action: A) => boolean = () => true
+): DubcapGapModel | null {
+  const found = [...copies, ...actions.filter((action) => action.beforeDubcap)].find((copy) => copy.dubcapWindow?.gap)
+    ?.dubcapWindow?.gap;
+  if (!found) {
+    return null;
+  }
+  const gap: DubcapGap = found;
+  const optionOf = new Map(actions.map((action) => [action.key, action.optionKey]));
+  const copyOf = new Map<string, string>();
+  for (const copy of copies) {
+    const base = copy.beforeDubcapOf;
+    // A copy per leveling phase: the action's own phase's takes its launches.
+    if (base && (!copyOf.has(base) || copy.optionKey === optionOf.get(base))) {
+      copyOf.set(base, copy.key);
+    }
+  }
+  const groupsBySeconds = new Map<number, { indexes: number[]; columns: number[] }>();
+  const memberOf = (action: A) => {
+    const seconds = Math.max(1, action.durationSeconds);
+    const members = groupsBySeconds.get(seconds) ?? { indexes: [], columns: [] };
+    groupsBySeconds.set(seconds, members);
+    return members;
+  };
+  actions.forEach((action, index) => {
+    if (action.beforeDubcap) {
+      memberOf(action).columns.push(index);
+    } else if (!action.dubcap && copyOf.has(action.key) && eligible(action)) {
+      memberOf(action).indexes.push(index);
+    }
+  });
+  if (groupsBySeconds.size === 0) {
+    return null;
+  }
+  const end = gap.endSeconds;
+  const aroundSleep = (gap.nights?.length ?? 0) > 0;
+  const spans = [0, 1, 2].map((lane) => dubcapGapSpans(gap, lane));
+  const groups: DubcapGapGroup[] = Array.from(groupsBySeconds.entries()).map(([seconds, { indexes, columns }], group) => ({
+    indexes,
+    columns,
+    seconds,
+    total: `dgq_${group}`,
+    prefixes: [0, 1, 2].map((lane) =>
+      aroundSleep
+        ? spans[lane].map((_, span) => `dgp_${lane}_${group}_${span}`)
+        : spans[lane].length > 0 ? [`dgp_${lane}_${group}`] : []
+    ),
+    finals: [0, 1, 2].map((lane) => (aroundSleep ? spans[lane].map((_, span) => `dgf_${lane}_${group}_${span}`) : [])),
+  }));
+  const constraints: string[] = [];
+  const bounds: string[] = [`  dgmk >= ${Math.max(0, ...gap.laneStartSeconds.map((seconds) => seconds || 0)) / 3600}`];
+  const integerVars: string[] = [];
+  const excluded = { work: [] as string[], launches: [] as string[] };
+  const minus = (terms: string[]) => terms.map((term) => ` - ${term}`).join("");
+  groups.forEach((group, index) => {
+    const laneVars = [...group.prefixes.flat(), ...group.finals.flat()];
+    // No more before the event than the plan makes of this length, and no more than each slot fits alone.
+    const room = [0, 1, 2].reduce((sum, lane) => sum + dubcapGapRoom(gap, lane, group.seconds), 0);
+    const columns = group.columns.map((i) => missionVars[i]);
+    if (group.indexes.length > 0) {
+      bounds.push(`  0 <= ${group.total} <= ${room}`);
+      constraints.push(`  dg_take_${index}: ${group.total}${minus(group.indexes.map((i) => missionVars[i]))} <= 0`);
+      excluded.work.push(`${group.seconds / (3 * 3600)} ${group.total}`);
+      excluded.launches.push(group.total);
+    }
+    // The slots carry the copies' launches and those split off the ordinary ones, no more.
+    const carried = [...columns, ...(group.indexes.length > 0 ? [group.total] : [])];
+    constraints.push(`  dg_split_${index}: ${carried.join(" + ")}${minus(laneVars)} = 0`);
+    for (let lane = 0; lane < 3; lane += 1) {
+      spans[lane].forEach(([from, to], span) => {
+        if (!aroundSleep) {
+          bounds.push(`  0 <= ${group.prefixes[lane][0]} <= ${Math.floor((end - from) / group.seconds)}`);
+          integerVars.push(group.prefixes[lane][0]);
+          return;
+        }
+        bounds.push(
+          `  0 <= ${group.prefixes[lane][span]} <= ${Math.floor((to - from) / group.seconds)}`,
+          `  0 <= ${group.finals[lane][span]} <= ${from + group.seconds <= end ? 1 : 0}`
+        );
+        integerVars.push(group.prefixes[lane][span], group.finals[lane][span]);
+      });
+    }
+  });
+  for (let lane = 0; lane < 3; lane += 1) {
+    const laneSpans = spans[lane];
+    if (laneSpans.length === 0) {
+      continue;
+    }
+    if (!aroundSleep) {
+      const work = groups.map((group) => `${group.seconds / 3600} ${group.prefixes[lane][0]}`);
+      constraints.push(`  dg_time_${lane}: ${work.join(" + ")} <= ${(end - laneSpans[0][0]) / 3600}`);
+      constraints.push(`  dg_end_${lane}: dgmk${minus(work)} >= ${laneSpans[0][0] / 3600}`);
+      continue;
+    }
+    // Hours a span's sends keep the slot: its prefixes, or all of them.
+    const work = (span: number, withFinals: boolean) => groups.flatMap((group) => [
+      `${group.seconds / 3600} ${group.prefixes[lane][span]}`,
+      ...(withFinals ? [`${group.seconds / 3600} ${group.finals[lane][span]}`] : []),
+    ]);
+    const longest = Math.max(...groups.map((group) => group.seconds));
+    const shortest = Math.min(...groups.map((group) => group.seconds));
+    laneSpans.forEach(([from, to], span) => {
+      const start = `dgs_${lane}_${span}`;
+      const used = `dgu_${lane}_${span}`;
+      // As in buildDubcapModel: only an unused span that an earlier span's last send runs past needs room.
+      const latest = span === 0 ? from : Math.max(from, laneSpans[span - 1][1] + longest);
+      const overrun = Math.max(0, latest - to) / 3600;
+      bounds.push(`  ${span === 0 ? from / 3600 : 0} <= ${start} <= ${latest / 3600}`, `  0 <= ${used} <= 1`);
+      integerVars.push(used);
+      const spanVars = groups.flatMap((group) => [group.prefixes[lane][span], group.finals[lane][span]]);
+      constraints.push(`  dg_use_${lane}_${span}: ${spanVars.join(" + ")} - ${Math.floor((to - from) / shortest) + 1} ${used} <= 0`);
+      constraints.push(`  dg_wake_${lane}_${span}: ${start} - ${from / 3600} ${used} >= 0`);
+      constraints.push(
+        overrun > 0
+          ? `  dg_time_${lane}_${span}: ${start} + ${work(span, false).join(" + ")} + ${overrun} ${used} <= ${to / 3600 + overrun}`
+          : `  dg_time_${lane}_${span}: ${start} + ${work(span, false).join(" + ")} <= ${to / 3600}`
+      );
+      constraints.push(`  dg_last_${lane}_${span}: ${groups.map((group) => group.finals[lane][span]).join(" + ")} <= 1`);
+      if (span > 0) {
+        constraints.push(`  dg_chain_${lane}_${span}: ${start} - dgs_${lane}_${span - 1}${minus(work(span - 1, true))} >= 0`);
+      }
+    });
+    // Every send, the last span's last one too, is back by the gap's end.
+    const last = laneSpans.length - 1;
+    constraints.push(`  dg_back_${lane}: dgs_${lane}_${last} + ${work(last, true).join(" + ")} <= ${end / 3600}`);
+    constraints.push(`  dg_end_${lane}: dgmk - dgs_${lane}_${last}${minus(work(last, true))} >= 0`);
+  }
+  return { gap, groups, constraints, bounds, integerVars, excluded, copyOf };
+}
+
+/**
+ * Place the solver's sends before the event in their slots, in seconds from
+ * the plan's start: span by span, as early as they can, long ones first then
+ * a span's last one, the next span's first waiting for the morning. Each
+ * length's launches come out of the plan's ordinary launches of that length
+ * and go on the actions' copies before the event: `moved` is how many each
+ * action gives up.
+ *
+ * When the plan has nothing at or after the event (no `eventLaunches`, and
+ * no ordinary launches past these and its `prepLaunches`), it ends when these
+ * are back, so they go out soonest instead: longest first, each to the slot
+ * it is back from first (spreadDubcapGapSends), when that fits.
+ */
+export function readDubcapGapAllocation(
+  model: DubcapGapModel,
+  actions: DubcapAction[],
+  missionCounts: Record<string, number>,
+  solution: HighsSolveResult,
+  options: { eventLaunches?: number; prepLaunches?: number } = {}
+): { lanes: DubcapAllocationBlock[][]; moved: Record<string, number> } {
+  const { gap } = model;
+  const left = { ...missionCounts };
+  const moved: Record<string, number> = {};
+  const lanes: DubcapAllocationBlock[][] = [[], [], []];
+  const counted = (variable: string | undefined) =>
+    variable ? Math.max(0, Math.round(solution.Columns?.[variable]?.Primal || 0)) : 0;
+  const take = (group: DubcapGapGroup, lane: number, count: number, startSeconds: number): number => {
+    let at = startSeconds;
+    // The copies with columns first, then launches split off the ordinary ones.
+    for (const index of [...group.columns, ...group.indexes]) {
+      const key = actions[index].key;
+      const launches = Math.min(count, Math.max(0, left[key] || 0));
+      if (launches > 0) {
+        const split = !actions[index].beforeDubcap;
+        const actionKey = split ? model.copyOf.get(key)! : key;
+        lanes[lane].push({ actionKey, launches, startSeconds: at, endSeconds: at + launches * group.seconds });
+        at += launches * group.seconds;
+        left[key] -= launches;
+        if (split) moved[key] = (moved[key] || 0) + launches;
+        count -= launches;
+      }
+    }
+    if (count > 0) {
+      throw new Error("Slot counts before the dubcap do not match the planned launches.");
+    }
+    return at;
+  };
+  const ordered = model.groups.slice().sort((a, b) => b.seconds - a.seconds);
+  for (let lane = 0; lane < 3; lane += 1) {
+    let free = gap.laneStartSeconds[lane] || 0;
+    dubcapGapSpans(gap, lane).forEach(([from], span) => {
+      if (!ordered.some((group) => counted(group.prefixes[lane][span]) + counted(group.finals[lane][span]) > 0)) {
+        return;
+      }
+      let at = Math.max(free, from);
+      for (const group of ordered) {
+        at = take(group, lane, counted(group.prefixes[lane][span]), at);
+      }
+      for (const group of ordered) {
+        at = take(group, lane, counted(group.finals[lane][span]), at);
+      }
+      free = at;
+    });
+  }
+  const sent = Object.values(moved).reduce((sum, launches) => sum + launches, 0);
+  if (actions.some((action) => action.beforeDubcap && (left[action.key] || 0) > 0)) {
+    throw new Error("Sends before the dubcap were left out of their slots.");
+  }
+  const ordinary = actions.reduce(
+    (sum, action) => sum + (action.dubcap || action.beforeDubcap ? 0 : Math.max(0, missionCounts[action.key] || 0)),
+    0
+  );
+  const nothingAfter = (options.eventLaunches ?? 0) === 0 && ordinary - sent <= (options.prepLaunches ?? 0);
+  const placed = (nothingAfter && spreadDubcapGapSends(gap, lanes)) || lanes;
+  for (const lane of placed) {
+    for (const block of lane) {
+      const seconds = (block.endSeconds - block.startSeconds) / block.launches;
+      if (block.endSeconds > gap.endSeconds + 1e-6) {
+        throw new Error("A send before the dubcap would be back after it starts.");
+      }
+      for (let launch = 0; launch < block.launches; launch += 1) {
+        if (!outsideNights(gap.nights, block.startSeconds + launch * seconds)) {
+          throw new Error("A send before the dubcap would leave while the player is asleep.");
+        }
+      }
+    }
+  }
+  return { lanes: placed, moved };
+}
+
+/**
+ * The same sends before the event, placed to be back soonest: longest first,
+ * each to the slot it would be back from first (leaving only while the player
+ * is up). Null when that misses the gap's end somewhere: the solver's packing
+ * stands.
+ */
+function spreadDubcapGapSends(gap: DubcapGap, lanes: DubcapAllocationBlock[][]): DubcapAllocationBlock[][] | null {
+  const sends = lanes
+    .flat()
+    .flatMap((block) => {
+      const seconds = (block.endSeconds - block.startSeconds) / block.launches;
+      return Array.from({ length: block.launches }, () => ({ actionKey: block.actionKey, seconds }));
+    })
+    .sort((a, b) => b.seconds - a.seconds || a.actionKey.localeCompare(b.actionKey));
+  const spans = [0, 1, 2].map((lane) => dubcapGapSpans(gap, lane));
+  const free = [0, 1, 2].map((lane) => gap.laneStartSeconds[lane] || 0);
+  // When a send can leave a slot that frees up at `at`: then, or the next morning.
+  const leaves = (lane: number, at: number): number | null => {
+    for (const [from, to] of spans[lane]) {
+      const start = Math.max(at, from);
+      if (start <= to + 1e-6) return start;
+    }
+    return null;
+  };
+  const spread: DubcapAllocationBlock[][] = [[], [], []];
+  for (const send of sends) {
+    let best: { lane: number; start: number } | null = null;
+    for (let lane = 0; lane < 3; lane += 1) {
+      const start = leaves(lane, free[lane]);
+      if (start === null || start + send.seconds > gap.endSeconds + 1e-6) continue;
+      if (!best || start < best.start - 1e-6) best = { lane, start };
+    }
+    if (!best) {
+      return null;
+    }
+    const lane = spread[best.lane];
+    const last = lane.at(-1);
+    if (last && last.actionKey === send.actionKey && Math.abs(last.endSeconds - best.start) < 1e-6) {
+      last.launches += 1;
+      last.endSeconds += send.seconds;
+    } else {
+      lane.push({ actionKey: send.actionKey, launches: 1, startSeconds: best.start, endSeconds: best.start + send.seconds });
+    }
+    free[best.lane] = best.start + send.seconds;
+  }
+  return spread;
+}
+
 /**
  * Continue after the reserved window and event returns, retaining lane
  * occupancy. A fresh event's lanes shift to `startSeconds`; a live event's
@@ -524,7 +941,10 @@ export function scheduleAfterDubcap(
   const lanes = allocation.lanes.map((lane) => lane.map((block) => ({
     ...block, startSeconds: block.startSeconds + offset, endSeconds: block.endSeconds + offset,
   })));
-  const free = lanes.map((lane, index) => lane.at(-1)?.endSeconds ?? (window.live ? Math.max(startSeconds, window.laneStartSeconds[index] || 0) : startSeconds));
+  // An empty slot opens at its lane start (an anchored event's, from its zero).
+  const free = lanes.map((lane, index) => lane.at(-1)?.endSeconds ?? (window.live
+    ? Math.max(startSeconds, window.laneStartSeconds[index] || 0)
+    : startSeconds + (window.anchored ? window.laneStartSeconds[index] || 0 : 0)));
   const eventReturns = Math.max(offset + window.windowSeconds, ...free);
   const phaseByShape = new Map<string, { level: number; endSeconds: number; readySeconds: number }>();
   let previousStart = 0;

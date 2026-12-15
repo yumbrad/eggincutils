@@ -414,6 +414,7 @@ const planMissionRowSchema = z.object({
   inAirDubcapMultiplier: z.number().int().min(2).optional(),
   rowKey: z.string().min(1).optional(),
   dubcap: z.boolean().optional(),
+  beforeDubcap: z.boolean().optional(),
   lockedLaunches: nonNegativeIntSchema.optional(),
 });
 
@@ -554,7 +555,8 @@ const virtueTankPlanUnitSchema = z.object({
   isPrep: z.boolean().optional(),
   prepOrder: z.number().finite().optional(),
   locked: z.boolean().optional(),
-  launchOrder: nonNegativeFiniteSchema.optional(),
+  // From the event's zero: sends before an event that starts later come before it.
+  launchOrder: z.number().finite().optional(),
   fuelPerLaunch: virtueFuelVectorSchema.optional(),
   preFueled: virtueFuelVectorSchema.optional(),
   missionRowKey: z.string().min(1).optional(),
@@ -654,6 +656,8 @@ export const plannerResultSchema = z.object({
     multiplier: z.number().finite().min(1).default(2),
     live: z.boolean().default(false),
     startSeconds: nonNegativeFiniteSchema,
+    // An anchored event's time before it: when its sends are back, from the plan's start.
+    beforeEndSeconds: nonNegativeFiniteSchema.optional(),
     launches: nonNegativeIntSchema,
     makespanSeconds: nonNegativeFiniteSchema,
     missionSeconds: nonNegativeFiniteSchema,
@@ -671,7 +675,7 @@ export const plannerResultSchema = z.object({
       fueling: z.boolean().optional(),
       ship: z.string().min(1), durationType: z.string().min(1),
       level: nonNegativeIntSchema, targetAfxId: z.number().int().nullable().optional(),
-      isPrep: z.boolean(), dubcap: z.boolean(), locked: z.boolean().optional(),
+      isPrep: z.boolean(), dubcap: z.boolean(), locked: z.boolean().optional(), beforeDubcap: z.boolean().optional(),
       launches: nonNegativeIntSchema, startSeconds: nonNegativeFiniteSchema, endSeconds: nonNegativeFiniteSchema,
       tankIndex: nonNegativeIntSchema.optional(),
     }))),

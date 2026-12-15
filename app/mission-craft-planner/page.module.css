@@ -2338,6 +2338,24 @@
   font-weight: 600;
 }
 
+/* Ordinary sends while waiting for a dubcap that starts later. */
+.beforeDubcapBadge {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: color-mix(in oklab, var(--muted), transparent 85%);
+  color: var(--muted);
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+/* "Before the dubcap" / "In the dubcap" in the dubcap panel. */
+.dubcapSectionHeading {
+  margin: 12px 0 4px;
+  font-size: 0.85rem;
+}
+
 .shiftCapBannerTime {
   white-space: nowrap;
 }

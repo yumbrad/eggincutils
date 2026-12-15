@@ -53,6 +53,14 @@ ingredients.
 
 **Artifact Attainment / Mission Craft Planner**
 
+- A dubcap that starts later (Start **Dubcap start**, or a **Set time** before it) now plans the wait too: each
+slot flies sends that are back 15 minutes before the dubcap starts, at normal drops. The dubcap panel lists them
+per slot under **Before the dubcap**, so a slot's last one there is the last send before the dubcap (when to stop
+sending Exliners). In Path of Virtue they come out of the tanks ahead of the dubcap's own launches.
+  - The dubcap is pinned to the start you give it: a slot still busy then (prep, or a ship in the air) joins it
+when that's back. A finish time counts from the plan's start.
+  - With **Avoid sends while I sleep**, the sends before it leave only while you're up.
+
 - Start **Set time** with **Include one dubcap** now asks when the dubcap starts (it fills in the likely Sunday 9 AM
 Pacific). A set time inside the dubcap gets only what's left of it: start 30 minutes in, and the last event launch
 leaves 5 minutes before it really ends, not 30 minutes after. A set time before it waits for it, as **Dubcap start**

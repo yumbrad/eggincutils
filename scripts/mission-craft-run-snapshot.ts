@@ -878,9 +878,15 @@ async function run(options: CliOptions): Promise<RunDiagnostics> {
   const planStartMs =
     request.startAtMs != null && (request.startDelaySeconds ?? 0) > 0 ? request.startAtMs : Date.parse(loaded.snapshot.capturedAt);
   const solveProfile =
-    request.includeDubcap && request.startAtMs != null && request.dubcapStartMs != null
+    request.includeDubcap && request.dubcapStartMs != null
       ? withExpectedDubcap(delayedProfile, planStartMs, request.dubcapStartMs)
       : delayedProfile;
+  // A dubcap still to come: pinned to its start, with sends before it (times from the capture, as dubcapSleep's).
+  const clockStartMs = Date.parse(loaded.snapshot.capturedAt) + (request.startDelaySeconds ?? 0) * 1000;
+  const dubcapStartSeconds =
+    request.includeDubcap && request.dubcapStartMs != null && !solveProfile.liveDubcap
+      ? Math.max(0, (request.dubcapStartMs - clockStartMs) / 1000)
+      : undefined;
   const planStartedAt = Date.now();
   const plan = await planForTarget(
     solveProfile,
@@ -921,17 +927,9 @@ async function run(options: CliOptions): Promise<RunDiagnostics> {
         : {}),
       // As the page sends it: t=0 at the plan's start (captured, plus any later start).
       ...(loaded.snapshot.request.sleepWindow && loaded.snapshot.request.includeDubcap
-        ? {
-            dubcapSleep: {
-              startMs: Date.parse(loaded.snapshot.capturedAt) + (loaded.snapshot.request.startDelaySeconds ?? 0) * 1000,
-              sleep: loaded.snapshot.request.sleepWindow,
-              awakeForSeconds: 30 * 60,
-              ...(loaded.snapshot.request.dubcapStartMs != null && !solveProfile.liveDubcap
-                ? { eventStartMs: loaded.snapshot.request.dubcapStartMs }
-                : {}),
-            },
-          }
+        ? { dubcapSleep: { startMs: clockStartMs, sleep: loaded.snapshot.request.sleepWindow, awakeForSeconds: 30 * 60 } }
         : {}),
+      ...(dubcapStartSeconds !== undefined ? { dubcapStartSeconds } : {}),
       targetCraftedOnly: loaded.snapshot.request.targetCraftedOnly,
       onProgress: (event) => {
         progressEvents.push(event);

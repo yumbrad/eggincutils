@@ -7,6 +7,7 @@ import { buildMissionOptions, computeShipLevelsFromLaunchCounts, type MissionOpt
 import {
   DUBCAP_BED_MARGIN_SECONDS, DUBCAP_LAUNCH_MARGIN_SECONDS, DUBCAP_WINDOW_SECONDS, FRESH_DUBCAP_WINDOW,
   dubcapLaneRoom, dubcapLaneSpans, dubcapOverBy, liveDubcapLaneStarts, scheduleAfterDubcap, withExpectedDubcap,
+  DUBCAP_BEFORE_MARGIN_SECONDS, dubcapGapRoom, dubcapGapSpans,
 } from "./dubcap";
 import { scheduleAroundSleep } from "./sleep-schedule";
 import { TRILLION as T } from "./virtue-fuel";
@@ -59,15 +60,20 @@ function expectValidTimeline(result: PlannerResult): void {
     let end = 0;
     for (const block of lane) {
       expect(block.startSeconds).toBeGreaterThanOrEqual(end);
-      if (!block.isPrep && !block.dubcap) {
+      if (block.beforeDubcap) {
+        // Sends before an event that starts later are back before it does.
+        expect(event.beforeEndSeconds).toBeDefined();
+        expect(block.endSeconds).toBeLessThanOrEqual(event.beforeEndSeconds! + 1e-6);
+        expect(block.endSeconds).toBeLessThanOrEqual(event.startSeconds + 1e-6);
+      } else if (!block.isPrep && !block.dubcap) {
         expect(block.startSeconds).toBeGreaterThanOrEqual(event.startSeconds + event.windowSeconds);
       }
       end = block.endSeconds;
     }
   }
-  // One row per physical mission: event copies for each leveling phase fold together.
+  // One row per physical mission: event copies for each leveling phase fold together, as do the copies before it.
   const rowIdentities = result.missions.filter((row) => !row.inAir)
-    .map((row) => `${row.missionId}|${row.level}|${row.targetAfxId}|${Boolean(row.dubcap)}`);
+    .map((row) => `${row.missionId}|${row.level}|${row.targetAfxId}|${Boolean(row.dubcap)}|${Boolean(row.beforeDubcap)}`);
   expect(new Set(rowIdentities).size).toBe(rowIdentities.length);
   if (result.virtueTanks) {
     // Packing splits event launches; the finished plan has one unit per row and runs per slot.
@@ -481,6 +487,150 @@ describe("a live dubcap event", () => {
     expect(comparison.totalLaunches).toBe(3);
     expect(comparison.expectedHours).toBeCloseTo(38.4);
   }, 120_000);
+});
+
+describe("sends before a dubcap that starts later", () => {
+  const H = 3600;
+  const startsIn = 40 * H;
+  const backBy = startsIn - DUBCAP_BEFORE_MARGIN_SECONDS;
+  const before = (result: PlannerResult) =>
+    result.missions.filter((row) => row.beforeDubcap).reduce((sum, row) => sum + row.launches, 0);
+  const beforeBlocks = (result: PlannerResult) => result.dubcap!.fullLanes.map((lane) => lane.filter((block) => block.beforeDubcap));
+
+  it("fills each slot's time before it with sends back before it starts", async () => {
+    // 15 cubes: one extended Henerprise a slot before the event (3), two a slot in it (12).
+    const result = await plan([extended], 15, { dubcapStartSeconds: startsIn });
+    const event = result.dubcap!;
+    expect(result.unmetItems).toEqual([]);
+    expect(event).toMatchObject({ live: false, startSeconds: startsIn, beforeEndSeconds: backBy });
+    expect(before(result)).toBe(3);
+    expect(launches(result, true)).toBe(6);
+    expect(launches(result, false) - before(result)).toBe(0);
+    for (const lane of beforeBlocks(result)) {
+      expect(lane).toEqual([expect.objectContaining({ launches: 1, startSeconds: 0, endSeconds: extended.durationSeconds })]);
+    }
+    // The event's two waves start at its expected start.
+    expect(event.makespanSeconds).toBe(startsIn + 2 * extended.durationSeconds);
+    expect(result.notes.some((note) => note.includes("Before the dubcap: 3 launches at normal drops"))).toBe(true);
+    expect(result.notes.some((note) => note.includes("The dubcap starts when you expect it, 40h 00m into the plan"))).toBe(true);
+    expectValidTimeline(result);
+  }, 120_000);
+
+  it("finishes before it when the goals fit the time before it", async () => {
+    // Three meteorites: one short Henerprise a slot, all back at 9.6 h, not three in a row or the event's.
+    const result = await plan([short], 3, { dubcapStartSeconds: startsIn, targets: [{ targetItemId: "gold-meteorite-1", quantity: 3 }] });
+    expect(result.unmetItems).toEqual([]);
+    expect(before(result)).toBe(3);
+    expect(launches(result, true)).toBe(0);
+    expect(beforeBlocks(result).map((lane) => lane.map((block) => block.launches))).toEqual([[1], [1], [1]]);
+    expect(result.dubcap!.makespanSeconds).toBe(short.durationSeconds);
+    expect(result.expectedHours).toBeCloseTo(9.6);
+    expectValidTimeline(result);
+  }, 120_000);
+
+  it("credits a leveling ship's sends before it to its leveling, packed into tanks", async () => {
+    // BCR levels during the plan: its copies before the event keep columns of their own (crediting later
+    // leveling phases); the rest of the plan's sends before it are split off its ordinary launches.
+    const shipLevels = computeShipLevelsFromLaunchCounts({
+      CHICKEN_ONE: { SHORT: 4 }, CHICKEN_NINE: { SHORT: 6 }, CHICKEN_HEAVY: { SHORT: 12 }, BCR: { SHORT: 15 },
+    });
+    const missionOptions = buildMissionOptions(shipLevels, 60, 0).filter((option) => option.ship === "BCR");
+    const lootData = { missions: missionOptions.map((option) => ({ afxShip: 0, afxDurationType: 0, missionId: option.missionId,
+      levels: [0, 1, 2, 3, 4, 5].map((level) => ({ level, targets: [{ totalDrops: 5000, targetAfxId: 10000,
+        items: [{ afxId: 0, afxLevel: 1, itemId: "gold-meteorite-1", counts: [30, 0, 0, 0] }] }] })) })) } as LootJson;
+    const result = await planForTarget({ ...profileFor(missionOptions), shipLevels }, "gold-meteorite-1", 2500, 1, {
+      includeDubcap: true, lootData, solverFn: solveWithHighs, objectiveMode: "virtueFuel", dubcapStartSeconds: startsIn,
+      virtueTank: { shiftCap: 4, startMode: "current", capacity: 500 * T,
+        currentContents: { curiosity: 200 * T, integrity: 200 * T, kindness: 200 * T, resilience: 200 * T } },
+    });
+    expect(result.unmetItems).toEqual([]);
+    expect(before(result)).toBeGreaterThan(0);
+    expect(result.dubcap!.startSeconds).toBe(startsIn);
+    expectValidTimeline(result);
+  }, 120_000);
+
+  it("lets a slot still busy at the start join the event late", async () => {
+    const inAir = { ship: "HENERPRISE", durationType: "EPIC", status: "EXPLORING", level: 0, capacity: 1, targetAfxId: 10000, secondsRemaining: 45 * H };
+    const profile = { ...profileFor([extended]), inFlightMissions: [inAir] };
+    // 14 cubes: a send before the event in each free slot (2), and six in it (12): the busy slot's two
+    // leave 5 h in and 43.4 h in.
+    const result = await plan([extended], 14, { dubcapStartSeconds: startsIn }, profile);
+    const event = result.dubcap!;
+    expect(result.unmetItems).toEqual([]);
+    expect(before(result)).toBe(2);
+    expect(launches(result, true)).toBe(6);
+    const busy = event.lanes.findIndex((lane) => lane[0]?.startSeconds === 5 * H);
+    expect(busy).toBeGreaterThanOrEqual(0);
+    expect(beforeBlocks(result)[busy]).toEqual([]);
+    expectValidTimeline(result);
+  }, 120_000);
+
+  it("counts a finish time from the plan's start", async () => {
+    // Back by hour 100: the event has 60 h after it starts, one extended wave, not two.
+    const result = await plan([extended], 15, { dubcapStartSeconds: startsIn, finishWithinSeconds: 100 * H });
+    expect(result.schedule.totalSeconds).toBeLessThanOrEqual(100 * H);
+    expect(result.budget?.overFinishTime).toBeFalsy();
+    expect(launches(result, true)).toBe(3);
+    expect(before(result)).toBe(3);
+  }, 120_000);
+
+  it("leaves only while the player is up, and lands back by the start", async () => {
+    // Friday 20:00 UTC; the dubcap starts Sunday noon; asleep 23:00-07:00 UTC.
+    const startMs = Date.UTC(2026, 11, 11, 20);
+    const sleep = { bedMinutes: 23 * 60, wakeMinutes: 7 * 60 };
+    const minute = (seconds: number) => ((((startMs + seconds * 1000) / 60_000) % 1440) + 1440) % 1440;
+    const awake = (seconds: number) => minute(seconds) >= sleep.wakeMinutes && minute(seconds) <= sleep.bedMinutes - DUBCAP_BED_MARGIN_SECONDS / 60;
+    const goals = [{ targetItemId: "puzzle-cube-1", quantity: 9 }, { targetItemId: "gold-meteorite-1", quantity: 30 }];
+    const result = await plan([extended, chickfiant], 9, {
+      targets: goals, dubcapStartSeconds: startsIn,
+      dubcapSleep: { startMs, sleep, utcOffsetAt: () => 0, awakeForSeconds: 0 },
+    });
+    expect(result.unmetItems).toEqual([]);
+    expect(before(result)).toBeGreaterThan(0);
+    const departures = beforeBlocks(result).flat().flatMap((block) => {
+      const each = (block.endSeconds - block.startSeconds) / block.launches;
+      return Array.from({ length: block.launches }, (_, launch) => block.startSeconds + launch * each);
+    });
+    expect(departures.every(awake)).toBe(true);
+    expect(beforeBlocks(result).flat().every((block) => block.endSeconds <= backBy)).toBe(true);
+    expectValidTimeline(result);
+  }, 120_000);
+
+  it("packs the sends before it into tanks ahead of the event's launches", async () => {
+    const result = await plan([extended, chickfiant], 15, {
+      objectiveMode: "virtueFuel",
+      virtueTank: { shiftCap: 6, startMode: "current", capacity: 500 * T, currentContents: { curiosity: 60 * T, kindness: 60 * T, resilience: 40 * T } },
+      targets: [{ targetItemId: "puzzle-cube-1", quantity: 15 }],
+      dubcapStartSeconds: startsIn,
+    });
+    expect(result.unmetItems).toEqual([]);
+    expect(before(result)).toBeGreaterThan(0);
+    const tanks = result.virtueTanks!;
+    const beforeRows = new Set(result.missions.filter((row) => row.beforeDubcap).map((row) => row.rowKey));
+    const eventRows = new Set(result.missions.filter((row) => row.dubcap).map((row) => row.rowKey));
+    const unitRow = new Map(tanks.units.map((unit) => [unit.id, unit.missionRowKey]));
+    const order = tanks.pack.launchOrder.map((entry) => unitRow.get(entry.unitId));
+    const lastBefore = Math.max(...order.flatMap((row, index) => (beforeRows.has(row) ? [index] : [])));
+    const firstEvent = Math.min(...order.flatMap((row, index) => (eventRows.has(row) ? [index] : [])));
+    expect(lastBefore).toBeLessThan(firstEvent);
+    expect(tanks.pack.schedule.makespanSeconds).toBe(result.dubcap!.makespanSeconds);
+    expectValidTimeline(result);
+  }, 120_000);
+});
+
+describe("a gap's room around nights", () => {
+  const H = 3600;
+  const gap = { endSeconds: 40 * H, laneStartSeconds: [0, 0, 30 * H], nights: [{ fromSeconds: 3 * H, toSeconds: 11 * H }, { fromSeconds: 27 * H, toSeconds: 35 * H }] };
+
+  it("splits a slot's time at each night, and every send is back by the end", () => {
+    expect(dubcapGapSpans(gap, 0)).toEqual([[0, 3 * H - 1], [11 * H, 27 * H - 1], [35 * H, 40 * H]]);
+    // Free mid-night: from the morning.
+    expect(dubcapGapSpans(gap, 2)).toEqual([[35 * H, 40 * H]]);
+    // 10 h sends: one before the first night (back at 10, waits for 11), 11 and 21 (back at 31, waits for 35); 35 isn't back by 40.
+    expect(dubcapGapRoom(gap, 0, 10 * H)).toBe(3);
+    expect(dubcapGapRoom({ ...gap, nights: undefined }, 0, 10 * H)).toBe(4);
+    expect(dubcapGapRoom(gap, 2, 10 * H)).toBe(0);
+  });
 });
 
 describe("a set start inside the dubcap set for it", () => {

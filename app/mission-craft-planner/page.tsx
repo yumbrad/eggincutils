@@ -53,6 +53,7 @@ import { planForTarget, computeMonolithicPaths, type PlanBudget, type PlannerPro
 import { createDemoProfile, isBlankEid } from "../../lib/demo-profile";
 import type { LootJson } from "../../lib/loot-data";
 import {
+  DUBCAP_BEFORE_MARGIN_SECONDS,
   DUBCAP_LAUNCH_MARGIN_SECONDS,
   DUBCAP_WINDOW_SECONDS,
   dubcapOverBy,
@@ -253,6 +254,8 @@ type PlanResponse = {
       /** Stable row id that virtue tank units point back at. */
       rowKey?: string;
       dubcap?: boolean;
+      /** Sent while waiting for a dubcap that starts later, back before it starts. */
+      beforeDubcap?: boolean;
       /** How many of the row's launches are locked launches. */
       lockedLaunches?: number;
     }>;
@@ -525,14 +528,16 @@ function storePlanFile(raw: string, deviceEid: string): string | null {
   delete requestInputs.finishWithinSeconds;
   delete requestInputs.startDelaySeconds;
   delete requestInputs.startMode;
-  // Sleep hours and a dubcap's start only belong to the request with a finish time or a dubcap
-  // planned around sleep (otherwise they're the timeline's).
+  // Sleep hours only belong to the request with a finish time or a dubcap planned around sleep
+  // (otherwise they're the timeline's).
   const dubcapAroundSleep = Boolean(request.includeDubcap && file.output.plan.dubcap?.sleep);
-  // A set start keeps its dubcap's start: it says how much of the event the plan gets.
-  const setStartDubcap = Boolean(request.includeDubcap && request.startAtMs != null && request.dubcapStartMs != null);
+  // A dubcap's start belongs to a request with a dubcap: it pins the event, and a set start's says
+  // how much of the event the plan gets.
+  const keepsDubcapStart = Boolean(request.includeDubcap && request.dubcapStartMs != null);
+  const setStartDubcap = keepsDubcapStart && request.startAtMs != null;
   if (requestInputs.finishByMs == null && !dubcapAroundSleep) {
     delete requestInputs.sleepWindow;
-    if (!setStartDubcap) delete requestInputs.dubcapStartMs;
+    if (!keepsDubcapStart) delete requestInputs.dubcapStartMs;
   }
   // A running dubcap starts when the plan does.
   if (file.output.plan.dubcap?.live && !setStartDubcap) {
@@ -1600,11 +1605,13 @@ function dubcapBlockLook(plan: PlanResponse["plan"], block: DubcapScheduleBlock,
   const phase: "prep" | "mission" = block.isPrep ? "prep" : "mission";
   const id = block.isPrep
     ? `event-prep:${block.ship}|${block.durationType}|${block.level}`
-    : `event-plan:${block.fueling ? "fueling" : block.missionRowKey ?? colorKey}:${block.dubcap ? "dubcap" : block.locked ? "locked" : "ordinary"}`;
+    : `event-plan:${block.fueling ? "fueling" : block.missionRowKey ?? colorKey}:${
+        block.dubcap ? "dubcap" : block.locked ? "locked" : block.beforeDubcap ? "before" : "ordinary"
+      }`;
   return {
     id,
     label: `${titleCaseShip(block.ship)} ${durationTypeWithLevelLabel(block.durationType, block.level)}`,
-    subtitle: `${block.fueling ? "Partly fueled · " : ""}${block.locked ? "Locked · " : ""}${block.isPrep ? `Prep · ${afxIdToTargetFamilyName(block.targetAfxId ?? 10000)}` : afxIdToTargetFamilyName(block.targetAfxId ?? 10000)}${block.dubcap ? ` · dubcap ×${plan.dubcap?.multiplier ?? 2}` : ""}`,
+    subtitle: `${block.fueling ? "Partly fueled · " : ""}${block.locked ? "Locked · " : ""}${block.isPrep ? `Prep · ${afxIdToTargetFamilyName(block.targetAfxId ?? 10000)}` : afxIdToTargetFamilyName(block.targetAfxId ?? 10000)}${block.dubcap ? ` · dubcap ×${plan.dubcap?.multiplier ?? 2}` : block.beforeDubcap ? " · before the dubcap" : ""}`,
     phase,
     color: colors.get(colorKey) ?? prepTimelineColor(colorKey),
   };
@@ -1824,7 +1831,8 @@ function dubcapClockParts(
       const kinds = eventByTank.get(block.tankIndex ?? 0) ?? [];
       addClockKind(kinds, kind);
       eventByTank.set(block.tankIndex ?? 0, kinds);
-    } else if (block.isPrep || block.locked) {
+    } else if (block.isPrep || block.locked || block.beforeDubcap) {
+      // Prep, locked launches and the sends before an anchored event keep their slot and time.
       for (let launch = 0; launch < block.launches; launch += 1) {
         fixed.push({ key, lane: laneIndex, startSeconds: block.startSeconds + launch * each, durationSeconds: each });
       }
@@ -2193,10 +2201,88 @@ function eventClock(seconds: number): string {
   return `${Math.floor(minutes / 60)}:${String(minutes % 60).padStart(2, "0")}`;
 }
 
+type BeforeDubcapSend = {
+  key: string;
+  launches: number;
+  startSeconds: number;
+  endSeconds: number;
+  ship: string;
+  durationType: string;
+  level: number;
+  targetAfxId?: number | null;
+  tankIndex?: number;
+};
+
+/**
+ * Sends before a dubcap that starts later, per slot: what to keep the slots
+ * busy with while waiting, each slot's last one the last to send before it.
+ */
+function BeforeDubcapSlots({
+  lanes,
+  at,
+  backBy,
+  tankLabels,
+}: {
+  lanes: BeforeDubcapSend[][];
+  at: (seconds: number) => string;
+  backBy: string;
+  tankLabels?: string[];
+}) {
+  const sends = lanes.flat().reduce((sum, block) => sum + block.launches, 0);
+  if (sends === 0) {
+    return null;
+  }
+  return (
+    <>
+      <h4 className={styles.dubcapSectionHeading}>Before the dubcap</h4>
+      <p className="muted">
+        {pluralize(sends, "send", "sends")} at normal drops while you wait, each back by {backBy},{" "}
+        {DUBCAP_BEFORE_MARGIN_SECONDS / 60} min before the dubcap starts. A slot&apos;s last send here is its last before the
+        dubcap: anything later would still be out when it starts.
+      </p>
+      <div className={styles.dubcapLanes}>
+        {lanes.map((lane, index) => (
+          <div className={styles.dubcapLane} key={index}>
+            <h4>Slot {index + 1}</h4>
+            <table>
+              <thead><tr><th>Launch</th><th>Ship / target</th><th>Return</th></tr></thead>
+              <tbody>{lane.map((block, blockIndex) => {
+                const duration = (block.endSeconds - block.startSeconds) / block.launches;
+                return (
+                  <tr key={`${block.key}:${blockIndex}`}>
+                    <td className={styles.dubcapClock}>
+                      {at(block.startSeconds)}
+                      {block.launches > 1 && <>–{at(block.endSeconds - duration)}</>}
+                    </td>
+                    <td>
+                      {block.launches > 1 && <>{block.launches}× </>}{titleCaseShip(block.ship)}<br />
+                      <span className="muted">
+                        {durationTypeWithLevelLabel(block.durationType, block.level)} · {afxIdToTargetFamilyName(block.targetAfxId ?? 10000)}
+                      </span>
+                      {block.launches > 1 && <div className="muted">Every {formatDurationFromHours(duration / 3600)}</div>}
+                      {block.tankIndex != null && (
+                        <div className="muted">{tankLabels?.[block.tankIndex] ?? `Tank ${block.tankIndex + 1}`}</div>
+                      )}
+                    </td>
+                    <td className={styles.dubcapClock}>{at(block.endSeconds)}</td>
+                  </tr>
+                );
+              })}</tbody>
+            </table>
+            {lane.length === 0 && <p className="muted">Nothing to send in this slot before the dubcap.</p>}
+          </div>
+        ))}
+      </div>
+      <h4 className={styles.dubcapSectionHeading}>In the dubcap</h4>
+    </>
+  );
+}
+
 /**
  * The event's launches per slot, timed from the event's start (a fresh event)
  * or from the plan's start (a live one: when the profile was read, or
- * `laterStartMs`). `tankLabels` names the fuel tanks in Path of Virtue.
+ * `laterStartMs`). `tankLabels` names the fuel tanks in Path of Virtue. Sends
+ * before an event that starts later come first.
  */
 function DubcapTimeline({
   event,
@@ -2216,6 +2302,12 @@ function DubcapTimeline({
     const startMs = clockPlan.schedule.startMs;
     const lanes = clockPlan.schedule.lanes.map((lane) => lane.filter((block) => block.event));
     const launches = lanes.flat().reduce((sum, block) => sum + block.launches, 0);
+    const beforeLanes = clockPlan.schedule.lanes.map((lane) => lane.flatMap((block): BeforeDubcapSend[] => {
+      const source = clockPlan.display.get(block.key)?.block;
+      return source?.beforeDubcap
+        ? [{ ...source, key: block.key, launches: block.launches, startSeconds: block.startSeconds, endSeconds: block.endSeconds }]
+        : [];
+    }));
     return (
       <section className={styles.timelinePanel}>
         <h3 style={{ marginTop: 0 }}>{heading}</h3>
@@ -2224,6 +2316,12 @@ function DubcapTimeline({
           {clockAt(startMs, clockPlan.schedule.event.startSeconds)} to {clockAt(startMs, clockPlan.schedule.event.endSeconds)}; the last
           launch leaves by {clockAt(startMs, clockPlan.schedule.event.lastLaunchSeconds)}.
         </p>
+        <BeforeDubcapSlots
+          lanes={beforeLanes}
+          at={(seconds) => clockAt(startMs, seconds)}
+          backBy={clockAt(startMs, clockPlan.schedule.event.startSeconds - DUBCAP_BEFORE_MARGIN_SECONDS)}
+          tankLabels={tankLabels}
+        />
         {launches > 0 ? (
           <div className={styles.dubcapLanes}>
             {lanes.map((lane, index) => (
@@ -2291,11 +2389,24 @@ function DubcapTimeline({
           {event.startSeconds > 0 && (
             <>
               {" "}
-              {event.fullLanes.some((lane) => lane.some((block) => block.locked)) ? "Locked launches, prep" : "Prep"} and
-              current missions take {formatDurationFromHours(event.startSeconds / 3600)} first.
+              {event.beforeEndSeconds !== undefined
+                ? `It starts ${formatDurationFromHours(event.startSeconds / 3600)} into the plan.`
+                : `${event.fullLanes.some((lane) => lane.some((block) => block.locked)) ? "Locked launches, prep" : "Prep"} and current missions take ${formatDurationFromHours(event.startSeconds / 3600)} first.`}
             </>
           )}
         </p>
+      )}
+      {event.beforeEndSeconds !== undefined && (
+        <BeforeDubcapSlots
+          lanes={event.fullLanes.map((lane) =>
+            lane.flatMap((block, index): BeforeDubcapSend[] =>
+              block.beforeDubcap ? [{ ...block, key: `${block.missionRowKey ?? block.ship}:${index}` }] : []
+            )
+          )}
+          at={(seconds) => `+${eventClock(seconds)}`}
+          backBy={`+${eventClock(event.beforeEndSeconds)} from the plan's start`}
+          tankLabels={tankLabels}
+        />
       )}
       {event.launches > 0 ? (
         <div className={styles.dubcapLanes}>
@@ -2739,7 +2850,7 @@ function buildVirtueTankPlanView(
     const prepReason = prepReasonByShape.get(`${unit.ship}|${unit.durationType}`);
     const subtitle = mission
       ? `${unit.locked ? "Locked · " : ""}${afxIdToTargetFamilyName(mission.targetAfxId)}${
-          mission.dubcap ? ` · dubcap ×${plan.dubcap?.multiplier ?? 2}` : ""
+          mission.dubcap ? ` · dubcap ×${plan.dubcap?.multiplier ?? 2}` : mission.beforeDubcap ? " · before the dubcap" : ""
         }${unit.isPrep && !unit.locked && prepReason ? ` · ${prepReasonLabel(prepReason)}` : ""}`
       : unit.preFueled
         ? `Partly fueled · ${afxIdToTargetFamilyName(unit.targetAfxId ?? 10000)}${
@@ -4345,6 +4456,11 @@ function renderMissionTableRow(
           </span>
         )}
         {mission.dubcap && <span className={styles.dubcapBadge}>dubcap</span>}
+        {mission.beforeDubcap && (
+          <span className={styles.beforeDubcapBadge} title="Sent while you wait for the dubcap, and back before it starts: normal drops">
+            before dubcap
+          </span>
+        )}
         {mission.inAir && (mission.inAirDubcapMultiplier ?? 1) > 1 && (
           <span
             className={styles.dubcapBadge}
@@ -4684,7 +4800,7 @@ function allocatePrepLaunches(plan: PlanResponse["plan"]): {
   const byPrep = plan.progression.prepLaunches.map(() => [] as Array<{ missionIndex: number; launches: number }>);
   const byMission = new Map<number, { launches: number; reasons: Set<string> }>();
   const roomByMission = plan.missions.map((mission) =>
-    mission.inAir || mission.dubcap ? 0 : Math.max(0, Math.round(mission.launches))
+    mission.inAir || mission.dubcap || mission.beforeDubcap ? 0 : Math.max(0, Math.round(mission.launches))
   );
   plan.progression.prepLaunches.forEach((prep, prepIndex) => {
     let left = Math.max(0, Math.round(prep.launches));
@@ -6071,14 +6187,11 @@ export default function MissionCraftPlannerPage() {
         : null,
     [profileSnapshot, response]
   );
-  // A dubcap still to come, pinned to the start time set for it (with a set start, the one the plan was built for).
+  // A dubcap still to come, pinned to the start the plan was built for (plans from before that kept
+  // it only with a finish time or sleep hours, so Dubcap start falls back to its field).
   const dubcapAnchorMs =
     response?.plan.dubcap && !response.plan.dubcap.live
-      ? effectiveStartMode === "dubcap"
-        ? dubcapStartMs
-        : lastSolveRequest?.startAtMs != null
-          ? (lastSolveRequest.dubcapStartMs ?? null)
-          : null
+      ? lastSolveRequest?.dubcapStartMs ?? (effectiveStartMode === "dubcap" ? dubcapStartMs : null)
       : null;
   const sleepBed = sleepWindow?.bedMinutes ?? null;
   const sleepWake = sleepWindow?.wakeMinutes ?? null;
@@ -7022,14 +7135,8 @@ export default function MissionCraftPlannerPage() {
     ...(activeFinishByMs != null ? { finishByMs: activeFinishByMs } : {}),
     ...(effectiveStartMode === "custom" && startAtMs != null ? { startAtMs } : {}),
     ...(setStartAsksDubcap && dubcapStartMs != null ? { dubcapStartMs } : {}),
-    // A dubcap's start changes the solve through a finish time (which counts from it), and
-    // through sleep hours (which nights the event's launches go around).
-    ...(effectiveStartMode === "dubcap" &&
-    (activeFinishByMs != null || (includeDubcap && sleepWindow)) &&
-    dubcapStartMs != null &&
-    !knownLiveDubcap
-      ? { dubcapStartMs }
-      : {}),
+    // A dubcap still to come: the plan pins the event to its start and fills the time before it.
+    ...(effectiveStartMode === "dubcap" && dubcapStartMs != null && !knownLiveDubcap ? { dubcapStartMs } : {}),
     // Sleep changes the solve through a finish time (the plan has to fit it around the nights) and
     // a dubcap (its launches leave only while you're up).
     ...((activeFinishByMs != null || includeDubcap) && sleepWindow ? { sleepWindow } : {}),
@@ -7166,18 +7273,15 @@ export default function MissionCraftPlannerPage() {
         const startDelaySeconds =
           snapshotRequest.startAtMs != null ? Math.max(0, (snapshotRequest.startAtMs - solveNowMs) / 1000) : 0;
         const delayedProfile = startDelaySeconds > 0 ? profileAfter(profile, startDelaySeconds) : profile;
-        // A set start inside the dubcap set for it: the plan gets what's left of the event.
+        const planStartMs = solveNowMs + startDelaySeconds * 1000;
+        // A start inside the dubcap set for it: the plan gets what's left of the event.
         const solveProfile =
-          snapshotRequest.includeDubcap && snapshotRequest.startAtMs != null && snapshotRequest.dubcapStartMs != null
-            ? withExpectedDubcap(delayedProfile, solveNowMs + startDelaySeconds * 1000, snapshotRequest.dubcapStartMs)
+          snapshotRequest.includeDubcap && snapshotRequest.dubcapStartMs != null
+            ? withExpectedDubcap(delayedProfile, planStartMs, snapshotRequest.dubcapStartMs)
             : delayedProfile;
-        // The finish time counts from the start: a set time, or a dubcap still to come (a live one starts now).
-        const finishFromMs =
-          snapshotRequest.startAtMs != null
-            ? Math.max(solveNowMs, snapshotRequest.startAtMs)
-            : snapshotRequest.dubcapStartMs != null && !solveProfile.liveDubcap
-              ? Math.max(solveNowMs, snapshotRequest.dubcapStartMs)
-              : solveNowMs;
+        // The finish time counts from the plan's start (a set time, or now), as the plan's own
+        // schedule does: a dubcap still to come is that far into it.
+        const finishFromMs = planStartMs;
         // With sleep hours or a dubcap pinned to its start, the finish time holds to the plan as it
         // will be flown: the same clock schedule the timeline draws.
         const clockAnchorMs = snapshotRequest.dubcapStartMs != null && !solveProfile.liveDubcap ? snapshotRequest.dubcapStartMs : null;
@@ -7234,14 +7338,11 @@ export default function MissionCraftPlannerPage() {
               : {}),
             // The event's launches leave only while you're up, from the plan's start (a set time, or now).
             ...(snapshotRequest.includeDubcap && clockSleep
-              ? {
-                  dubcapSleep: {
-                    startMs: solveNowMs + startDelaySeconds * 1000,
-                    sleep: clockSleep,
-                    awakeForSeconds: AWAKE_AT_START_SECONDS,
-                    ...(clockAnchorMs != null ? { eventStartMs: clockAnchorMs } : {}),
-                  },
-                }
+              ? { dubcapSleep: { startMs: planStartMs, sleep: clockSleep, awakeForSeconds: AWAKE_AT_START_SECONDS } }
+              : {}),
+            // A dubcap still to come: the event is pinned there, with sends before it.
+            ...(snapshotRequest.includeDubcap && clockAnchorMs != null
+              ? { dubcapStartSeconds: Math.max(0, (clockAnchorMs - planStartMs) / 1000) }
               : {}),
             selectedConsumptionItemIds,
             solverFn: highsRef.current.solve,
@@ -8422,8 +8523,9 @@ export default function MissionCraftPlannerPage() {
                 </label>
                 <HelpTip label="Include one dubcap">
                   Uses the dubcap running when you build the plan, if there is one. Otherwise one fresh 48-hour window
-                  with double drops, once prep and current missions return; calendar waiting is excluded. With Avoid
-                  sends while I sleep on, the event&apos;s launches leave only while you&apos;re up.
+                  with double drops: at the dubcap&apos;s start when Start says when that is (with sends that are back
+                  before it while you wait), else once prep and current missions return. With Avoid sends while I sleep
+                  on, the event&apos;s launches leave only while you&apos;re up.
                 </HelpTip>
               </div>
               {knownLiveDubcap && (
@@ -8496,9 +8598,10 @@ export default function MissionCraftPlannerPage() {
                       <span className={styles.fieldLabel}>Start</span>
                       <HelpTip label="Start">
                         When you send the plan&apos;s first launches. Ships already in the air land when they land. Dubcap
-                        start puts a dubcap that hasn&apos;t begun at its start time, with prep before it; while one is
-                        running, the plan starts now. A set time plans as if you built it then; with a dubcap, it also
-                        asks when the dubcap starts, and a set time inside the dubcap gets only what&apos;s left of it.
+                        start puts a dubcap that hasn&apos;t begun at its start time: until then, prep, and sends that are
+                        back {DUBCAP_BEFORE_MARGIN_SECONDS / 60} min before it starts. While one is running, the plan starts
+                        now. A set time plans as if you built it then; with a dubcap, it also asks when the dubcap starts,
+                        and a set time inside the dubcap gets only what&apos;s left of it.
                       </HelpTip>
                     </span>
                     <fieldset className={styles.virtueOptSegment}>
@@ -9159,7 +9262,7 @@ export default function MissionCraftPlannerPage() {
               <div className={styles.timelinePanel}>
                 <p className={`muted ${styles.timelineIntro}`}>
                   {planClock
-                    ? `3-slot launch schedule on your clock${planClock.input.sleep ? "; shaded bands are nights" : ""}.${response.plan.dubcap ? " Prep, then the dubcap window, then ordinary missions once the event's ships return." : ""}`
+                    ? `3-slot launch schedule on your clock${planClock.input.sleep ? "; shaded bands are nights" : ""}.${response.plan.dubcap ? (response.plan.dubcap.fullLanes.some((lane) => lane.some((block) => block.beforeDubcap)) ? " Prep, sends back before the dubcap, the dubcap window, then ordinary missions once the event's ships return." : " Prep, then the dubcap window, then ordinary missions once the event's ships return.") : ""}`
                     : response.plan.dubcap
                       ? "3-slot launch schedule: prep, then the dubcap window, then ordinary missions once the event's ships return."
                       : "Heuristic 3-slot timeline view of recommended launches. Exact ordering can vary, but total workload matches the plan."}

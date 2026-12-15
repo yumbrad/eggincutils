@@ -140,9 +140,15 @@ export function lockedTargetMatches(lockTargetAfxId: number, targetAfxId: number
 
 export function lockedGroupMatches(
   group: LockedLaunchGroup,
-  mission: { ship: string; durationType: string; dubcap?: boolean }
+  mission: { ship: string; durationType: string; dubcap?: boolean; beforeDubcap?: boolean }
 ): boolean {
-  return mission.ship === group.ship && mission.durationType === group.durationType && Boolean(mission.dubcap) === group.dubcap;
+  // Sends before a dubcap that starts later aren't locked ones: those fly first, on their own.
+  return (
+    mission.ship === group.ship &&
+    mission.durationType === group.durationType &&
+    Boolean(mission.dubcap) === group.dubcap &&
+    !mission.beforeDubcap
+  );
 }
 
 /**
@@ -151,7 +157,10 @@ export function lockedGroupMatches(
  * first). Rows already in the air don't count.
  */
 export function assignLockedLaunches(
-  rows: ReadonlyArray<{ ship: string; durationType: string; level: number; targetAfxId: number; launches: number; dubcap?: boolean; inAir?: boolean }>,
+  rows: ReadonlyArray<{
+    ship: string; durationType: string; level: number; targetAfxId: number; launches: number;
+    dubcap?: boolean; beforeDubcap?: boolean; inAir?: boolean;
+  }>,
   groups: LockedLaunchGroup[]
 ): number[] {
   const locked = rows.map(() => 0);
