@@ -49,6 +49,7 @@ import {
 import { plannerPlanFueling, writeSavedPlannerPlanLaunches } from "../../lib/preplan-import";
 import { planLaunchProgress, type LaunchRecord, type PlanLaunchProgress } from "../../lib/launch-progress";
 import useHighsWorker from "../../lib/use-highs-worker";
+import HelpTip from "../help-tip";
 import { planForTarget, computeMonolithicPaths, type PlanBudget, type PlannerProgressEvent, type PlannerResult } from "../../lib/planner";
 import { createDemoProfile, isBlankEid } from "../../lib/demo-profile";
 import type { LootJson } from "../../lib/loot-data";
@@ -61,6 +62,11 @@ import {
   type DubcapPlan,
   type DubcapScheduleBlock,
 } from "../../lib/dubcap";
+import {
+  likeliestForecastStartMs,
+  nextSundayNineAmPacificMs,
+  type DubcapForecast,
+} from "../../lib/dubcap-forecast";
 import { profileAfter } from "../../lib/in-flight";
 import {
   bestStartTime,
@@ -570,7 +576,6 @@ function storePlanFile(raw: string, deviceEid: string): string | null {
   writePlannerSourcePreferences(source, {
     targetRows: request.targets?.length ? request.targets : [{ targetItemId: request.targetItemId, quantity: request.quantity }],
     targetCraftedOnly: request.targetCraftedOnly,
-    includeSlotted: sourceFilters.includeSlotted,
     includeInventoryRare: sourceFilters.includeInventoryRare,
     includeInventoryEpic: sourceFilters.includeInventoryEpic,
     includeInventoryLegendary: sourceFilters.includeInventoryLegendary,
@@ -586,8 +591,13 @@ function storePlanFile(raw: string, deviceEid: string): string | null {
     ...(request.finishByMs != null && request.finishByMs > nowMs ? { finishByMs: request.finishByMs, finishByOn: true } : {}),
     ...(startMode !== "now" ? { startMode } : {}),
     ...(request.startAtMs != null && request.startAtMs > nowMs ? { startAtMs: request.startAtMs } : {}),
-    ...(request.dubcapStartMs != null && request.dubcapStartMs > nowMs ? { dubcapStartMs: request.dubcapStartMs } : {}),
+    // A loaded plan keeps its dubcap start rather than following the forecast.
+    ...(request.dubcapStartMs != null && request.dubcapStartMs > nowMs
+      ? { dubcapStartMs: request.dubcapStartMs, dubcapStartPicked: true }
+      : {}),
   });
+  // Slotted is one setting for both planners, not saved per farm.
+  writeStoredBoolean(SHARED_INCLUDE_SLOTTED_KEYS, Boolean(sourceFilters.includeSlotted));
   // The plan's sleep hours, which the Start option and its timeline go by.
   if (request.sleepWindow) {
     writeStoredString(
@@ -912,6 +922,7 @@ function shipImageUrl(filename: string, host: string = SHIP_IMAGE_HOST): string 
 type PlannerSourcePreferences = {
   targetRows?: Array<{ targetItemId?: string; itemId?: string; quantity?: number; quantityInput?: string; craftGoal?: boolean }>;
   targetCraftedOnly?: boolean;
+  /** No longer saved per farm: Slotted is one setting shared with the XP planner (LOCAL_PREF_KEYS.sharedIncludeSlotted). */
   includeSlotted?: boolean;
   includeInventoryRare?: boolean;
   includeInventoryEpic?: boolean;
@@ -932,6 +943,8 @@ type PlannerSourcePreferences = {
   startMode?: PlanStartMode;
   startAtMs?: number;
   dubcapStartMs?: number;
+  /** The player set the dubcap start; otherwise it follows the forecast. */
+  dubcapStartPicked?: boolean;
 };
 
 /** Now, when a dubcap starts (one running now, or the time set for the next), or a time set by hand. */
@@ -4658,7 +4671,7 @@ function VirtueTankMissionRows({
                     ) : (
                       <span
                         className={styles.prepBadge}
-                        title="Ship-leveling launch with no target drops; see the Horizon progression plan"
+                        title="Ship-leveling launch with no target drops; see Prep launches below"
                       >
                         Prep
                       </span>
@@ -5093,43 +5106,6 @@ function lockedLaunchRowsToLocks(rows: LockedLaunchRow[]): LockedLaunch[] {
 
 const ANY_TARGET_VALUE = "any";
 
-/**
- * A "?" after a control's name that shows what the control does: on click or
- * tap (an info-disclosure, which closes on a click elsewhere), and while a
- * mouse is over it.
- */
-function HelpTip({ label, children }: { label: string; children: ReactNode }) {
-  const [pinned, setPinned] = useState(false);
-  const [hovered, setHovered] = useState(false);
-  return (
-    <details
-      className={`info-disclosure ${styles.helpTip}`}
-      open={pinned || hovered}
-      onToggle={(event) => {
-        // Closed from outside (a click elsewhere, Escape).
-        if (!event.currentTarget.open) {
-          setPinned(false);
-          setHovered(false);
-        }
-      }}
-      onPointerEnter={(event) => event.pointerType === "mouse" && setHovered(true)}
-      onPointerLeave={(event) => event.pointerType === "mouse" && setHovered(false)}
-    >
-      <summary
-        className={styles.helpTipButton}
-        aria-label={`About ${label}`}
-        onClick={(event) => {
-          event.preventDefault();
-          setPinned((value) => !value);
-        }}
-      >
-        ?
-      </summary>
-      <p className="muted">{children}</p>
-    </details>
-  );
-}
-
 /** The goals a partial plan leaves short, as its banners list them. */
 function GoalShortfallList({ goals }: { goals: Array<{ itemId: string; requested: number; shortfall: number; craftGoal?: boolean }> }) {
   return (
@@ -5146,40 +5122,64 @@ function GoalShortfallList({ goals }: { goals: Array<{ itemId: string; requested
   );
 }
 
-/** "Sun 2:00 PM": a time within the next week or so. */
 /**
- * When the next dubcap probably starts: they almost always begin on a Sunday at
- * 9 AM Pacific (every one since mid-2023), every few weeks. The event feed only
- * lists one once it is running, so this is a guess the player can change.
+ * When the next dubcap probably starts, as a time still to come at `fromMs`:
+ * the forecast's likeliest (from the gaps between past dubcaps), else the
+ * next Sunday 9 AM Pacific. The event feed only lists one once it is running,
+ * so this is a guess the player can change.
  */
-function nextLikelyDubcapStartMs(fromMs: number): number {
-  try {
-    const pacific = new Intl.DateTimeFormat("en-US", {
-      timeZone: "America/Los_Angeles",
-      weekday: "short",
-      hour: "numeric",
-      hourCycle: "h23",
-    });
-    const from = new Date(fromMs);
-    for (let day = 0; day <= 8; day += 1) {
-      for (const utcHour of [16, 17]) {
-        const ms = Date.UTC(from.getUTCFullYear(), from.getUTCMonth(), from.getUTCDate() + day, utcHour);
-        if (ms <= fromMs) continue;
-        const parts = pacific.formatToParts(new Date(ms));
-        if (parts.find((part) => part.type === "weekday")?.value === "Sun" && Number(parts.find((part) => part.type === "hour")?.value) === 9) {
-          return ms;
-        }
-      }
-    }
-  } catch {
-    // No time zone data: fall through to a day out.
-  }
-  return Math.ceil((fromMs + 24 * 3_600_000) / 3_600_000) * 3_600_000;
+function nextLikelyDubcapStartMs(fromMs: number, forecast: DubcapForecast | null): number {
+  return likeliestForecastStartMs(forecast, fromMs) ?? nextSundayNineAmPacificMs(fromMs);
 }
 
-/** The likely dubcap for a plan starting at `planStartMs`: the one running then, else the next. */
-function likelyDubcapStartForMs(planStartMs: number): number {
-  return nextLikelyDubcapStartMs(planStartMs - (DUBCAP_WINDOW_SECONDS - DUBCAP_LAUNCH_MARGIN_SECONDS) * 1000);
+/** The likely dubcap for a plan starting at `planStartMs`: one whose launches are still open then, else the next. */
+function likelyDubcapStartForMs(planStartMs: number, forecast: DubcapForecast | null): number {
+  const openMs = (DUBCAP_WINDOW_SECONDS - DUBCAP_LAUNCH_MARGIN_SECONDS) * 1000;
+  return likeliestForecastStartMs(forecast, planStartMs, openMs) ?? nextSundayNineAmPacificMs(planStartMs - openMs);
+}
+
+/** "Sun Dec 27". */
+function formatForecastDay(ms: number): string {
+  return new Date(ms).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
+}
+
+/**
+ * Beside a dubcap start time: how likely it is, and the other likely Sundays
+ * to pick instead.
+ */
+function DubcapForecastHint({
+  forecast,
+  valueMs,
+  onPick,
+}: {
+  forecast: DubcapForecast | null;
+  valueMs: number;
+  onPick: (ms: number) => void;
+}) {
+  const candidates = (forecast?.candidates ?? []).filter((candidate) => candidate.startMs > Date.now());
+  if (candidates.length === 0) {
+    return <>Usually Sun 9 AM Pacific</>;
+  }
+  const chance = (probability: number | null) => (probability == null ? "" : ` (${Math.round(probability * 100)}%)`);
+  const chosen = candidates.find((candidate) => Math.abs(candidate.startMs - valueMs) < 60_000);
+  const others = candidates.filter((candidate) => candidate !== chosen);
+  const title = `From the gaps between the last ${forecast!.sampleGaps} regular dubcaps: each starts on a crafting-sale Sunday at 9 AM Pacific, 4 to 8 weeks after the one before. There's no official schedule, and Ultra-only dubcaps aren't predicted.`;
+  return (
+    <span className={styles.forecastHint} title={title}>
+      {chosen
+        ? chosen.probability == null
+          ? "Later than any gap so far"
+          : `${Math.round(chosen.probability * 100)}% likely`
+        : "Likely:"}
+      {chosen && others.length > 0 && <span>or</span>}
+      {others.map((candidate) => (
+        <button key={candidate.startMs} type="button" className={styles.forecastPick} onClick={() => onPick(candidate.startMs)}>
+          {formatForecastDay(candidate.startMs)}
+          {chance(candidate.probability)}
+        </button>
+      ))}
+    </span>
+  );
 }
 
 /** Beside a set start's dubcap time: where the plan's start falls in that dubcap. */
@@ -5322,7 +5322,9 @@ function LockedLaunchesEditor({
             <span key={row.id} className={styles.shipChip}>
               🔒 {Number(row.launchesInput) || 1}× {compactShipName(row.ship)}
               <span className={styles.shipChipDurations}>
-                <span className={styles[`shipChip${row.durationType}`]}>{durationChipLabel(row.durationType)}</span>
+                <span className={styles[`shipChip${row.durationType}`]} title={durationTypeLabel(row.durationType)}>
+                  {durationChipLabel(row.durationType)}
+                </span>
               </span>
               <span className={styles.lockedChipTarget}>
                 {targetLabel(row)}
@@ -5859,6 +5861,9 @@ export default function MissionCraftPlannerPage() {
   const [startMode, setStartMode] = useState<PlanStartMode>("now");
   const [startAtMs, setStartAtMs] = useState<number | null>(null);
   const [dubcapStartMs, setDubcapStartMs] = useState<number | null>(null);
+  // A dubcap start the player chose stays; one filled in follows the forecast.
+  const [dubcapStartPicked, setDubcapStartPicked] = useState(false);
+  const [dubcapForecast, setDubcapForecast] = useState<DubcapForecast | null>(null);
   // The start only matters to the options that tie a plan to the clock; with all of them off it is now.
   const startRowShown = sleepPrefs.on || finishByOn || includeDubcap;
   const effectiveStartMode: PlanStartMode =
@@ -5931,15 +5936,18 @@ export default function MissionCraftPlannerPage() {
     knownLiveDubcap.endsAtMs - DUBCAP_LAUNCH_MARGIN_SECONDS * 1000 > Math.max(Date.now(), startAtMs ?? 0);
   const setStartAsksDubcap =
     effectiveStartMode === "custom" && includeDubcap && startAtMs != null && !liveDubcapAtSetStart;
+  // The feed's latest regular dubcap is still running (known before a profile is read).
+  const dubcapRunningByFeed =
+    dubcapForecast != null && Date.now() < dubcapForecast.lastStartMs + DUBCAP_WINDOW_SECONDS * 1000;
   // A new set start keeps the dubcap set for it, unless that one is over by then or a likely one comes sooner.
   const setPlanStartAt = (ms: number | null) => {
     setStartAtMs(ms);
     if (ms == null) {
       return;
     }
-    const likelyMs = likelyDubcapStartForMs(ms);
-    if (dubcapStartMs == null || dubcapOverBy(dubcapStartMs, ms) || dubcapStartMs > likelyMs) {
-      setDubcapStartMs(likelyMs);
+    if (dubcapStartMs == null || dubcapOverBy(dubcapStartMs, ms) || !dubcapStartPicked) {
+      setDubcapStartMs(likelyDubcapStartForMs(ms, dubcapForecast));
+      setDubcapStartPicked(false);
     }
   };
   const isDemoMode = trimmedEid.length === 0;
@@ -5992,7 +6000,6 @@ export default function MissionCraftPlannerPage() {
   const buildCurrentSourcePreferences = (): PlannerSourcePreferences => ({
     targetRows: targetRows.map(targetRowToPlannerTarget),
     targetCraftedOnly,
-    includeSlotted,
     includeInventoryRare,
     includeInventoryEpic,
     includeInventoryLegendary,
@@ -6010,6 +6017,7 @@ export default function MissionCraftPlannerPage() {
     ...(startMode !== "now" ? { startMode } : {}),
     ...(startAtMs != null ? { startAtMs } : {}),
     ...(dubcapStartMs != null ? { dubcapStartMs } : {}),
+    ...(dubcapStartMs != null && dubcapStartPicked ? { dubcapStartPicked: true } : {}),
   });
 
   const applySourcePreferences = (preferences: PlannerSourcePreferences | null | undefined) => {
@@ -6024,7 +6032,6 @@ export default function MissionCraftPlannerPage() {
     setQuantity(primaryQuantity);
     setQuantityInput(String(primaryQuantity));
     setTargetCraftedOnly(Boolean(preferences?.targetCraftedOnly));
-    setIncludeSlotted(Boolean(preferences?.includeSlotted));
     setIncludeInventoryRare(Boolean(preferences?.includeInventoryRare));
     setIncludeInventoryEpic(Boolean(preferences?.includeInventoryEpic));
     setIncludeInventoryLegendary(Boolean(preferences?.includeInventoryLegendary));
@@ -6049,7 +6056,9 @@ export default function MissionCraftPlannerPage() {
     const savedStartAt = Number(preferences?.startAtMs);
     const savedDubcapStart = Number(preferences?.dubcapStartMs);
     setStartAtMs(Number.isFinite(savedStartAt) && savedStartAt > now ? savedStartAt : null);
-    setDubcapStartMs(Number.isFinite(savedDubcapStart) && savedDubcapStart > now ? savedDubcapStart : null);
+    const dubcapStartLive = Number.isFinite(savedDubcapStart) && savedDubcapStart > now;
+    setDubcapStartMs(dubcapStartLive ? savedDubcapStart : null);
+    setDubcapStartPicked(dubcapStartLive && preferences?.dubcapStartPicked === true);
     const savedMode = preferences?.startMode;
     setStartMode(
       savedMode === "dubcap" || (savedMode === "custom" && Number.isFinite(savedStartAt) && savedStartAt > now) ? savedMode : "now"
@@ -6957,14 +6966,37 @@ export default function MissionCraftPlannerPage() {
   useEffect(() => {
     if (prefsLoaded) writeStoredString([LOCAL_PREF_KEYS.plannerSleep], JSON.stringify(sleepPrefs));
   }, [sleepPrefs, prefsLoaded]);
-  // Dubcap start with no time set (or one that has passed) starts from the likely next one.
   useEffect(() => {
-    if (prefsLoaded && effectiveStartMode === "dubcap" && !knownLiveDubcap && dubcapStartMs == null) {
-      setDubcapStartMs(nextLikelyDubcapStartMs(Date.now()));
-    } else if (prefsLoaded && setStartAsksDubcap && dubcapStartMs == null) {
-      setDubcapStartMs(likelyDubcapStartForMs(startAtMs!));
+    let cancelled = false;
+    fetch("/api/dubcap-forecast")
+      .then((response) => (response.ok ? response.json() : null))
+      .then((data: { forecast?: DubcapForecast | null } | null) => {
+        if (!cancelled && data?.forecast && Array.isArray(data.forecast.candidates)) {
+          setDubcapForecast(data.forecast);
+        }
+      })
+      .catch(() => {
+        // No forecast: dubcap starts fall back to the next Sunday 9 AM Pacific.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+  // A dubcap start with no time set, or one filled in before the forecast came, takes the likeliest one.
+  useEffect(() => {
+    if (!prefsLoaded || (dubcapStartMs != null && dubcapStartPicked)) {
+      return;
     }
-  }, [prefsLoaded, effectiveStartMode, knownLiveDubcap, dubcapStartMs, setStartAsksDubcap, startAtMs]);
+    const likelyMs =
+      effectiveStartMode === "dubcap" && !knownLiveDubcap
+        ? nextLikelyDubcapStartMs(Date.now(), dubcapForecast)
+        : setStartAsksDubcap
+          ? likelyDubcapStartForMs(Math.max(Date.now(), startAtMs!), dubcapForecast)
+          : null;
+    if (likelyMs != null && (dubcapStartMs == null || (dubcapForecast && likelyMs !== dubcapStartMs))) {
+      setDubcapStartMs(likelyMs);
+    }
+  }, [prefsLoaded, effectiveStartMode, knownLiveDubcap, dubcapStartMs, dubcapStartPicked, dubcapForecast, setStartAsksDubcap, startAtMs]);
 
   useEffect(() => {
     if (!prefsLoaded) {
@@ -7900,10 +7932,9 @@ export default function MissionCraftPlannerPage() {
           <div className="brand-copy">
             <h1 className="brand-title">{MISSION_CRAFT_COPY.title}</h1>
             <p className="muted brand-subtitle">{MISSION_CRAFT_COPY.subtitle}</p>
-            <details className="info-disclosure">
-              <summary className="subtle-info-link">More info</summary>
-              <p className="muted">{MISSION_CRAFT_COPY.longDescription}</p>
-            </details>
+            <Link href={MISSION_CRAFT_COPY.howHref} className="subtle-info-link">
+              How it works
+            </Link>
           </div>
           <Link href="/" className="brand-home-link" aria-label="Back to main menu" title="Back to main menu">
             <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
@@ -7945,7 +7976,14 @@ export default function MissionCraftPlannerPage() {
                   />
                 </div>
                 <div className={styles.fieldBlock}>
-                  <label className={styles.fieldLabel} htmlFor="planner-inventory-source">Inventory source</label>
+                  <span className={styles.labelWithHelp}>
+                    <label className={styles.fieldLabel} htmlFor="planner-inventory-source">Inventory source</label>
+                    <HelpTip label="Inventory source" more="/how-it-works#path-of-virtue">
+                      Which farm to plan for. Each keeps its own artifacts; ship stars and crafting progress are shared.
+                      Path of Virtue ships launch from Humility on fuel from the virtue tank, so those plans count tank
+                      refills and shifts instead of weighing GE against time.
+                    </HelpTip>
+                  </span>
                   <div className={styles.selectWrap}>
                     <select
                       id="planner-inventory-source"
@@ -7982,6 +8020,12 @@ export default function MissionCraftPlannerPage() {
                 <div className={styles.controlCardTitle}>
                   <span className={styles.titleDot} aria-hidden="true" />
                   Ingredient sources
+                  <HelpTip label="Ingredient sources" more="/how-it-works#shiny">
+                    What the plan may use. Inventory is what you own; Dropped is what its missions are expected to bring.
+                    R, E and L are rare, epic and legendary (shiny) copies, skipped by default: they&apos;re usually worth
+                    keeping, and the game only crafts with one after you demote it. Slotted counts stones set in your
+                    artifacts, which you&apos;d have to take out.
+                  </HelpTip>
                 </div>
                 <div className={styles.cardSub}>Use = included in planning. Skip = excluded.</div>
               </div>
@@ -8026,6 +8070,11 @@ export default function MissionCraftPlannerPage() {
                       <span>Consumption</span>
                     </span>
                   </button>
+                  <HelpTip label="Consumption" more="/how-it-works#consume">
+                    Artifacts the plan may consume for their stones and stone fragments, from your inventory or its drops.
+                    It only consumes when you have stone goals and that beats farming the stones. Untick what you&apos;d rather
+                    keep.
+                  </HelpTip>
                   <span className={styles.selectorMeta}>
                     <span className={styles.shipSelectorCount}>
                       {selectedConsumptionItemIds.length} <em>selected</em>
@@ -8102,6 +8151,11 @@ export default function MissionCraftPlannerPage() {
                     <span>Ships</span>
                   </span>
                 </button>
+                <HelpTip label="Ships" more="/how-it-works#ships">
+                  Ships and mission lengths the plan may launch: S, M and L are Short, Standard and Extended. Untick what
+                  you won&apos;t fly, such as long missions you can&apos;t keep up with. Locked launches and Max stars goals can
+                  still use an unticked ship.
+                </HelpTip>
                 <span className={styles.selectorMeta}>
                   <span className={styles.shipSelectorCount}>
                     {shipSelectorSummary.selectedShips} <em>selected</em>
@@ -8137,7 +8191,11 @@ export default function MissionCraftPlannerPage() {
                         {compactShipName(entry.ship)}
                         <span className={styles.shipChipDurations}>
                           {selectedDurations.map((duration) => (
-                            <span key={duration.key} className={styles[`shipChip${duration.key}`]}>
+                            <span
+                              key={duration.key}
+                              className={styles[`shipChip${duration.key}`]}
+                              title={duration.label}
+                            >
                               {durationChipLabel(duration.key)}
                             </span>
                           ))}
@@ -8192,7 +8250,7 @@ export default function MissionCraftPlannerPage() {
                                     }));
                                   }}
                                 />
-                                <span>{durationChipLabel(d.key)}</span>
+                                <span title={d.label}>{durationChipLabel(d.key)}</span>
                               </label>
                             ))}
                           </div>
@@ -8224,21 +8282,23 @@ export default function MissionCraftPlannerPage() {
                   <span className={styles.titleDot} aria-hidden="true" />
                   Goals
                 </div>
-                <label className={styles.customCheck} htmlFor="targetCraftedOnly">
-                  <input
-                    id="targetCraftedOnly"
-                    type="checkbox"
-                    checked={targetCraftedOnly}
-                    onChange={(event) => setTargetCraftedOnly(event.target.checked)}
-                  />
-                  <span aria-hidden="true" />
-                  <span
-                    className={styles.tooltipValue}
-                    title="For artifact goals only, count crafted copies toward the requested goal and ignore mission drops of that same artifact. Stone, gold meteorite, geode, and solar titanium goals still count mission drops because they cannot be shiny."
-                  >
-                    Artifacts: only crafted
-                  </span>
-                </label>
+                <div className={styles.checkWithHelp}>
+                  <label className={styles.customCheck} htmlFor="targetCraftedOnly">
+                    <input
+                      id="targetCraftedOnly"
+                      type="checkbox"
+                      checked={targetCraftedOnly}
+                      onChange={(event) => setTargetCraftedOnly(event.target.checked)}
+                    />
+                    <span aria-hidden="true" />
+                    <span>Artifacts: only crafted</span>
+                  </label>
+                  <HelpTip label="Artifacts: only crafted" more="/how-it-works#shiny">
+                    Artifact goals count only crafted copies and ignore ship drops. Use it when you want to craft your
+                    entire goal, e.g. because you&apos;re raising craft count for shiny odds. Stone and ingredient goals
+                    still count drops.
+                  </HelpTip>
+                </div>
               </div>
               <GoalRowsEditor
                 rows={targetRows}
@@ -8345,7 +8405,7 @@ export default function MissionCraftPlannerPage() {
                     <div className={styles.shiftCapHead}>
                       <span className={styles.labelWithHelp}>
                         <label className={styles.fieldLabel} htmlFor="virtueShiftCap">Shift cap</label>
-                        <HelpTip label="Shift cap">
+                        <HelpTip label="Shift cap" more="/how-it-works#path-of-virtue">
                           {virtueShiftCap === 0 ? (
                             <>No refuels: the plan uses the initial tank and shows any goals it can&apos;t reach.</>
                           ) : (
@@ -8454,7 +8514,14 @@ export default function MissionCraftPlannerPage() {
                   </div>
                   <div className={styles.sliderLabels}>
                     <span>Save GE</span>
-                    <b>Balance</b>
+                    <span className={styles.labelWithHelp}>
+                      <b>Balance</b>
+                      <HelpTip label="Save GE or save time" more="/how-it-works#ge-or-time">
+                        What the best plan is. Toward Save time it crafts more of what it needs, which costs GE but beats
+                        waiting for drops; toward Save GE it farms more and crafts less. Path of Virtue plans are always the
+                        fastest within the shift cap.
+                      </HelpTip>
+                    </span>
                     <span>Save time</span>
                   </div>
                 </div>
@@ -8516,17 +8583,29 @@ export default function MissionCraftPlannerPage() {
                     id="includeDubcap"
                     type="checkbox"
                     checked={includeDubcap}
-                    onChange={(event) => setIncludeDubcap(event.target.checked)}
+                    onChange={(event) => {
+                      const on = event.target.checked;
+                      setIncludeDubcap(on);
+                      // A dubcap that hasn't begun is planned at its likely start, not as soon as slots free up.
+                      if (on && !knownLiveDubcap && !dubcapRunningByFeed && startMode === "now") {
+                        setStartMode("dubcap");
+                        if (dubcapStartMs == null || dubcapStartMs <= Date.now()) {
+                          setDubcapStartMs(nextLikelyDubcapStartMs(Date.now(), dubcapForecast));
+                          setDubcapStartPicked(false);
+                        }
+                      }
+                    }}
                     aria-describedby={knownLiveDubcap ? "dubcapHint" : undefined}
                   />
                   <span aria-hidden="true" />
                   <span>Include one dubcap</span>
                 </label>
-                <HelpTip label="Include one dubcap">
-                  Uses the dubcap running when you build the plan, if there is one. Otherwise one fresh 48-hour window
-                  with double drops: at the dubcap&apos;s start when Start says when that is (with sends that are back
-                  before it while you wait), else once prep and current missions return. With Avoid sends while I sleep
-                  on, the event&apos;s launches leave only while you&apos;re up.
+                <HelpTip label="Include one dubcap" more="/how-it-works#dubcap">
+                  Uses the dubcap running when you build the plan, if there is one. Otherwise one 48-hour window with
+                  double drops, at Start&apos;s Dubcap start (the likeliest date from past dubcaps, which you can change),
+                  with sends that are back before it while you wait. With Start at Now it begins as soon as prep and
+                  current missions return. With Avoid sends while I sleep on, the event&apos;s launches leave only while
+                  you&apos;re up.
                 </HelpTip>
               </div>
               {knownLiveDubcap && (
@@ -8597,10 +8676,11 @@ export default function MissionCraftPlannerPage() {
                   <div className={styles.startRow}>
                     <span className={styles.labelWithHelp}>
                       <span className={styles.fieldLabel}>Start</span>
-                      <HelpTip label="Start">
+                      <HelpTip label="Start" more="/how-it-works#dubcap">
                         When you send the plan&apos;s first launches. Ships already in the air land when they land. Dubcap
-                        start puts a dubcap that hasn&apos;t begun at its start time: until then, prep, and sends that are
-                        back {DUBCAP_BEFORE_MARGIN_SECONDS / 60} min before it starts. While one is running, the plan starts
+                        start puts a dubcap that hasn&apos;t begun at its start time, filled in with the likeliest date from
+                        the gaps between past dubcaps: until then, prep, and sends that are back{" "}
+                        {DUBCAP_BEFORE_MARGIN_SECONDS / 60} min before it starts. While one is running, the plan starts
                         now. A set time plans as if you built it then; with a dubcap, it also asks when the dubcap starts,
                         and a set time inside the dubcap gets only what&apos;s left of it.
                       </HelpTip>
@@ -8627,7 +8707,8 @@ export default function MissionCraftPlannerPage() {
                             onChange={() => {
                               setStartMode("dubcap");
                               if (dubcapStartMs == null || dubcapStartMs <= Date.now()) {
-                                setDubcapStartMs(nextLikelyDubcapStartMs(Date.now()));
+                                setDubcapStartMs(nextLikelyDubcapStartMs(Date.now(), dubcapForecast));
+                                setDubcapStartPicked(false);
                               }
                             }}
                           />
@@ -8675,6 +8756,12 @@ export default function MissionCraftPlannerPage() {
                       </span>
                     </div>
                   )}
+                  {effectiveStartMode === "now" && includeDubcap && !knownLiveDubcap && !dubcapRunningByFeed && (
+                    <p className={styles.dubcapHint}>
+                      Now plans a dubcap that starts as soon as your slots are free, not on its date. For the real one
+                      (likely {formatForecastDay(nextLikelyDubcapStartMs(Date.now(), dubcapForecast))}), pick Dubcap start.
+                    </p>
+                  )}
                   {effectiveStartMode === "custom" && includeDubcap && liveDubcapAtSetStart && (
                     <p className={styles.dubcapHint}>The dubcap running now lasts past this start: the plan gets what&apos;s left of it.</p>
                   )}
@@ -8688,6 +8775,7 @@ export default function MissionCraftPlannerPage() {
                         onChange={(event) => {
                           const ms = event.target.value ? new Date(event.target.value).getTime() : NaN;
                           setDubcapStartMs(Number.isFinite(ms) ? ms : null);
+                          setDubcapStartPicked(Number.isFinite(ms));
                         }}
                       />
                       <span
@@ -8695,6 +8783,19 @@ export default function MissionCraftPlannerPage() {
                         data-past={dubcapStartMs != null && dubcapOverBy(dubcapStartMs, Math.max(Date.now(), startAtMs!)) ? "1" : undefined}
                       >
                         {setStartDubcapHint(dubcapStartMs, Math.max(Date.now(), startAtMs!))}
+                        {dubcapStartMs != null && !dubcapOverBy(dubcapStartMs, Math.max(Date.now(), startAtMs!)) && (
+                          <>
+                            {" · "}
+                            <DubcapForecastHint
+                              forecast={dubcapForecast}
+                              valueMs={dubcapStartMs}
+                              onPick={(ms) => {
+                                setDubcapStartMs(ms);
+                                setDubcapStartPicked(true);
+                              }}
+                            />
+                          </>
+                        )}
                       </span>
                     </div>
                   )}
@@ -8712,29 +8813,45 @@ export default function MissionCraftPlannerPage() {
                           onChange={(event) => {
                             const ms = event.target.value ? new Date(event.target.value).getTime() : NaN;
                             setDubcapStartMs(Number.isFinite(ms) ? ms : null);
+                            setDubcapStartPicked(Number.isFinite(ms));
                           }}
                         />
                         <span className={styles.finishByHint} data-past={dubcapStartMs != null && dubcapStartMs <= Date.now() ? "1" : undefined}>
-                          {dubcapStartMs == null
-                            ? "Pick a time"
-                            : dubcapStartMs <= Date.now()
-                              ? "Passed"
-                              : "Usually Sun 9 AM Pacific"}
+                          {dubcapStartMs == null ? (
+                            "Pick a time"
+                          ) : dubcapStartMs <= Date.now() ? (
+                            "Passed"
+                          ) : (
+                            <DubcapForecastHint
+                              forecast={dubcapForecast}
+                              valueMs={dubcapStartMs}
+                              onPick={(ms) => {
+                                setDubcapStartMs(ms);
+                                setDubcapStartPicked(true);
+                              }}
+                            />
+                          )}
                         </span>
                       </div>
                     ))}
                 </div>
               )}
-              <label className={styles.customCheck} htmlFor="fastMode">
-                <input
-                  id="fastMode"
-                  type="checkbox"
-                  checked={fastMode}
-                  onChange={(event) => setFastMode(event.target.checked)}
-                />
-                <span aria-hidden="true" />
-                <span>Faster, less optimal solve</span>
-              </label>
+              <div className={styles.checkWithHelp}>
+                <label className={styles.customCheck} htmlFor="fastMode">
+                  <input
+                    id="fastMode"
+                    type="checkbox"
+                    checked={fastMode}
+                    onChange={(event) => setFastMode(event.target.checked)}
+                  />
+                  <span aria-hidden="true" />
+                  <span>Faster, less optimal solve</span>
+                </label>
+                <HelpTip label="Faster, less optimal solve">
+                  For big goals on a slow device: it tries fewer ship-leveling options and skips the last pass that trims
+                  GE, so the plan can take a little longer or cost a little more.
+                </HelpTip>
+              </div>
               <button type="submit" className={styles.buildButton} disabled={loading || !plannerReady}>
                 <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">
                   <path d="M8.9 1.25 3.6 8.45h3.55l-.05 6.3 5.3-7.2H8.85l.05-6.3Z" />
@@ -9019,7 +9136,7 @@ export default function MissionCraftPlannerPage() {
               );
             })()}
             <div className="card">
-              <div className="muted">Progression prep time</div>
+              <div className="muted">Prep launch time</div>
               <div className="kpi">{formatDurationFromHours(response.plan.progression.prepHours)}</div>
               <div className="muted">
                 {response.plan.progression.prepLaunches.length > 0
@@ -9280,7 +9397,7 @@ export default function MissionCraftPlannerPage() {
                     </strong>
                   </span>
                   <span>
-                    Horizon prep workload: <strong>{formatDurationFromHours(missionTimeline.prepSlotSeconds / 3 / 3600)}</strong>
+                    Prep workload: <strong>{formatDurationFromHours(missionTimeline.prepSlotSeconds / 3 / 3600)}</strong>
                   </span>
                   <span>
                     Farming mission workload:{" "}
@@ -9428,11 +9545,15 @@ export default function MissionCraftPlannerPage() {
           </div>
 
           <div className="panel">
-            <h2 style={{ marginTop: 0 }}>Horizon progression plan</h2>
+            <h2 style={{ marginTop: 0 }}>Prep launches</h2>
             {response.plan.progression.prepLaunches.length === 0 ? (
-              <p className="muted" style={{ margin: 0 }}>No ship-level/unlock prep launches were selected for this target.</p>
+              <p className="muted" style={{ margin: 0 }}>None: no ship needs unlocking or leveling first.</p>
             ) : (
               <div className="table-wrap">
+                <p className="muted" style={{ marginTop: 0 }}>
+                  Launches that unlock or level a ship before the plan farms with it: more stars carry more and can
+                  reach better drops.
+                </p>
                 <table>
                   <thead>
                     <tr>
@@ -9446,9 +9567,9 @@ export default function MissionCraftPlannerPage() {
                   <tbody>
                     {response.plan.progression.prepLaunches.map((prep, index) => (
                       <tr key={`${prep.ship}:${prep.durationType}:${index}`}>
-                        <td>{prep.reason}</td>
+                        <td>{prepReasonLabel(prep.reason)}</td>
                         <td>{titleCaseShip(prep.ship)}</td>
-                        <td>{prep.durationType}</td>
+                        <td>{durationTypeLabel(prep.durationType)}</td>
                         <td>
                           {prep.launches.toLocaleString()}
                           {(planProgressResult?.prepDone[index] ?? 0) > 0 && (

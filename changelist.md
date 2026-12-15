@@ -1,8 +1,31 @@
 **Changelist**
 
+- New **How it works** page (linked from the home page and every tool): which tool answers which question, the game
+facts the planners are built on (ships, stars, targets, crafting, shinies, dubcaps, Path of Virtue), how to read each
+plan, and why it plans the way it does. Controls' **?** help links to the reason behind them.
 - Various bug fixes
 
+**Ship Return Planner**
+
+- Remembers your FTL level, view and sort, and shares bedtime and wake-up with the Artifact Attainment Planner's sleep
+option, so they're set once.
+- A legend explains the return colors.
+
 **Craft XP / XP-GE Planner**
+
+- **Keep gold, geodes and titanium** (under Keep for your goals, on by default): XP crafts no longer spend the ingredients
+legendaries need. A goal that needs some still gets them first, and the drawer shows what keeping them costs in XP.
+- **GE budget**: both plans get the most XP they can for at most that many GE (type 5M, 1.2B or a plain number). Max XP
+solves for it; Max GE Efficiency crafts its best rows until the next craft would go over.
+- **Craft counts** (under Keep for your goals): every craftable artifact's crafts so far, the next craft's price, crafts
+left to 300 (cheapest crafts) and 400 (best shiny odds), and one craft's shiny odds now and at 400. **Aim for** 300 or 400
+adds the craft-count goal in one click.
+- **Slotted** is one setting for both planners again, off by default in both: the game only crafts with loose stones.
+Before, each planner had its own default and could switch the other's.
+- The two plan summaries sit above their own tables (Max GE Efficiency over Standalone Craft Options, Max XP over the
+Max-XP Craft Order), and each crafting level box says which plan it follows.
+- Changing an ingredient option or the inventory source after a Calculate now says the plan needs recalculating.
+- **?** help on the ingredient options, the crafting sale and both plans, tappable on phones.
 
 - Ships in the air that launched in a dubcap now show as **dubcap ×2** in the send list, on their own row. Their
 doubled drops were already counted; the list just didn't say so.
@@ -52,6 +75,16 @@ ingredients.
   - The post-plan XP box reflects the **Max GE Efficiency Plan** for the standalone table.
 
 **Artifact Attainment / Mission Craft Planner**
+
+- **Dubcap start** fills in the likeliest next dubcap instead of next Sunday. Regular dubcaps start on a crafting-sale
+Sunday 4, 6 or 8 weeks after the last one, and the hint gives each likely Sunday's odds from those gaps (today: Dec 27
+60%, Jan 10 35%), with a click to switch. A date you set yourself stays.
+- Ticking **Include one dubcap** with no dubcap running now sets Start to Dubcap start, so the plan is timed to the real
+event. Start at Now still plans one that begins as soon as your slots are free, and now says so.
+
+- **?** help on Inventory source, Ingredient sources, Consumption, Ships, Artifacts: only crafted, the Save GE / Save
+time slider and Faster solve. "Horizon progression plan" is now **Prep launches**, with readable reasons ("Level 8",
+"Unlock Atreggies Henliner") and lengths. "Add target" is now **Add goal**.
 
 - Shiny odds now count dubcap drops at their real size: a planned dubcap launch's drops are multiplied by the
 event's multiplier, and a ship in the air that launched in a dubcap by its own. They used to count at normal

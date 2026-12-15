@@ -1,0 +1,133 @@
+.toc {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  margin-top: 12px;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.toc a {
+  text-decoration: none;
+}
+
+.toc a:hover {
+  text-decoration: underline;
+}
+
+.doc {
+  display: grid;
+  gap: 14px;
+  margin-top: 14px;
+}
+
+.doc section {
+  scroll-margin-top: 12px;
+}
+
+.doc h2 {
+  margin: 0 0 8px;
+}
+
+.doc h3 {
+  margin: 16px 0 4px;
+  font-size: 15px;
+  scroll-margin-top: 12px;
+}
+
+.doc p,
+.doc li,
+.doc dd {
+  max-width: 76ch;
+  line-height: 1.5;
+}
+
+.doc p {
+  margin: 0 0 8px;
+}
+
+.doc ul,
+.doc ol {
+  margin: 0 0 8px;
+  padding-left: 22px;
+}
+
+.doc li {
+  margin-bottom: 4px;
+}
+
+.doc li[id] {
+  scroll-margin-top: 12px;
+}
+
+.concepts {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(330px, 100%), 1fr));
+  gap: 4px 24px;
+}
+
+.concepts h3 {
+  margin-top: 12px;
+}
+
+.answers {
+  font-size: 15px;
+}
+
+.pick {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 8px 16px;
+  margin: 0 0 12px;
+}
+
+.pick dt {
+  font-weight: 700;
+}
+
+.pick dd {
+  margin: 0;
+}
+
+.settings {
+  display: grid;
+  grid-template-columns: minmax(150px, max-content) 1fr;
+  gap: 6px 16px;
+  margin: 0;
+}
+
+.settings dt {
+  font-weight: 700;
+}
+
+.settings dd {
+  margin: 0;
+}
+
+.words {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr));
+  gap: 8px 20px;
+  margin: 0 0 10px;
+}
+
+.words dt {
+  font-weight: 700;
+}
+
+.words dd {
+  margin: 0;
+}
+
+@media (max-width: 640px) {
+  .pick,
+  .settings {
+    grid-template-columns: 1fr;
+    gap: 2px;
+  }
+
+  .pick dd,
+  .settings dd {
+    margin-bottom: 8px;
+  }
+}

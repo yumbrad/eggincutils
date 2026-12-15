@@ -2,8 +2,9 @@
 
 import Link from "next/link";
 import Image from "next/image";
-import React, { JSX, useEffect, useMemo, useState } from "react";
+import React, { JSX, useEffect, useMemo, useRef, useState } from "react";
 
+import { LOCAL_PREF_KEYS, readFirstStoredString, writeStoredString } from "../../lib/local-preferences";
 import { SHIP_TIMER_COPY } from "../../lib/ship-timer-copy";
 import styles from "./page.module.css";
 
@@ -574,6 +575,28 @@ function isLightThemeRoot(): boolean {
   return document.documentElement.dataset.theme === "light";
 }
 
+/** "23:00" from minutes after midnight, or null when not a whole minute of the day. */
+function minutesToTimeValue(value: unknown): string | null {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value >= 1440) {
+    return null;
+  }
+  return `${String(Math.floor(value / 60)).padStart(2, "0")}:${String(value % 60).padStart(2, "0")}`;
+}
+
+function timeValueToMinutes(value: string): number | null {
+  const match = value.match(/^(\d{2}):(\d{2})$/);
+  return match ? Number(match[1]) * 60 + Number(match[2]) : null;
+}
+
+function readStoredJson(key: string): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(readFirstStoredString([key]) || "null");
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
 export default function ShipTimerPage(): JSX.Element {
   // Empty until mount: the default launch time depends on the visitor's clock and
   // timezone, so rendering it during the prerender would not survive hydration.
@@ -587,8 +610,44 @@ export default function ShipTimerPage(): JSX.Element {
   const [darkMode, setDarkMode] = useState<boolean>(() => !isLightThemeRoot());
   const [chain, setChain] = useState<ChainLeg[]>([]);
   const [tooltip, setTooltip] = useState<TooltipState | null>(null);
+  const [settingsLoaded, setSettingsLoaded] = useState<boolean>(false);
+  // Opening a link doesn't save its settings as yours; changing one here does.
+  const settingsEdited = useRef<boolean>(false);
+  function edited<T>(set: (value: T) => void): (value: T) => void {
+    return (value) => {
+      settingsEdited.current = true;
+      set(value);
+    };
+  }
+  const editFtl = edited(setFtlValue);
+  const editSleepStart = edited(setSleepStartValue);
+  const editSleepEnd = edited(setSleepEndValue);
+  const editViewMode = edited(setViewMode);
+  const editSortMode = edited(setSortMode);
 
   useEffect(() => {
+    // A shared link's settings win; otherwise the ones you last used here, and the
+    // bedtime and wake-up the Artifact Attainment Planner's sleep option saves.
+    const stored = readStoredJson(LOCAL_PREF_KEYS.shipTimerSettings);
+    const storedSleep = readStoredJson(LOCAL_PREF_KEYS.plannerSleep);
+    if (typeof stored?.ftl === "number") {
+      setFtlValue(clampFtl(stored.ftl));
+    }
+    if (stored?.viewMode === "grouped" || stored?.viewMode === "flat") {
+      setViewMode(stored.viewMode);
+    }
+    if (stored?.sortMode === "ship" || stored?.sortMode === "return") {
+      setSortMode(stored.sortMode);
+    }
+    const storedBed = minutesToTimeValue(storedSleep?.bedMinutes);
+    const storedWake = minutesToTimeValue(storedSleep?.wakeMinutes);
+    if (storedBed) {
+      setSleepStartValue(storedBed);
+    }
+    if (storedWake) {
+      setSleepEndValue(storedWake);
+    }
+
     const params = new URLSearchParams(window.location.search);
     const launch = params.get("launch");
     const ftl = params.get("ftl");
@@ -613,7 +672,32 @@ export default function ShipTimerPage(): JSX.Element {
     if (sort === "ship" || sort === "return") {
       setSortMode(sort);
     }
+    setSettingsLoaded(true);
   }, []);
+
+  useEffect(() => {
+    if (!settingsLoaded || !settingsEdited.current) {
+      return;
+    }
+    writeStoredString([LOCAL_PREF_KEYS.shipTimerSettings], JSON.stringify({ ftl: ftlValue, viewMode, sortMode }));
+  }, [settingsLoaded, ftlValue, viewMode, sortMode]);
+
+  useEffect(() => {
+    if (!settingsLoaded || !settingsEdited.current) {
+      return;
+    }
+    const bedMinutes = timeValueToMinutes(sleepStartValue);
+    const wakeMinutes = timeValueToMinutes(sleepEndValue);
+    if (bedMinutes == null || wakeMinutes == null) {
+      return;
+    }
+    // Keep the planner's on/off; only the times are shared.
+    const storedSleep = readStoredJson(LOCAL_PREF_KEYS.plannerSleep);
+    writeStoredString(
+      [LOCAL_PREF_KEYS.plannerSleep],
+      JSON.stringify({ on: storedSleep?.on === true, bedMinutes, wakeMinutes })
+    );
+  }, [settingsLoaded, sleepStartValue, sleepEndValue]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -813,10 +897,9 @@ export default function ShipTimerPage(): JSX.Element {
           <div className="brand-copy">
             <h1 className="brand-title">{SHIP_TIMER_COPY.title}</h1>
             <p className="muted brand-subtitle">{SHIP_TIMER_COPY.subtitle}</p>
-            <details className="info-disclosure">
-              <summary className="subtle-info-link">More info</summary>
-              <p className="muted">{SHIP_TIMER_COPY.longDescription}</p>
-            </details>
+            <Link href={SHIP_TIMER_COPY.howHref} className="subtle-info-link">
+              How it works
+            </Link>
           </div>
           <Link href="/" className="brand-home-link" aria-label="Back to main menu" title="Back to main menu">
             <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
@@ -864,7 +947,7 @@ export default function ShipTimerPage(): JSX.Element {
               max={60}
               step={1}
               value={ftlValue}
-              onChange={(event) => setFtlValue(clampFtl(Number(event.target.value)))}
+              onChange={(event) => editFtl(clampFtl(Number(event.target.value)))}
             />
             <div className={styles.mutedSmall}>
               Each point reduces mission duration by 1% for Quintillion Chicken and higher ships.
@@ -915,12 +998,12 @@ export default function ShipTimerPage(): JSX.Element {
               id="sleepStartInput"
               type="time"
               value={sleepStartValue}
-              onChange={(event) => setSleepStartValue(event.target.value)}
+              onChange={(event) => editSleepStart(event.target.value)}
             />
           </div>
           <div className={styles.control}>
             <label htmlFor="sleepEndInput">Sleep window end</label>
-            <input id="sleepEndInput" type="time" value={sleepEndValue} onChange={(event) => setSleepEndValue(event.target.value)} />
+            <input id="sleepEndInput" type="time" value={sleepEndValue} onChange={(event) => editSleepEnd(event.target.value)} />
           </div>
         </div>
 
@@ -931,11 +1014,11 @@ export default function ShipTimerPage(): JSX.Element {
               <button
                 type="button"
                 className={viewMode === "grouped" ? styles.active : ""}
-                onClick={() => setViewMode("grouped")}
+                onClick={() => editViewMode("grouped")}
               >
                 Grouped by ship
               </button>
-              <button type="button" className={viewMode === "flat" ? styles.active : ""} onClick={() => setViewMode("flat")}>
+              <button type="button" className={viewMode === "flat" ? styles.active : ""} onClick={() => editViewMode("flat")}>
                 Flat list
               </button>
             </div>
@@ -943,10 +1026,10 @@ export default function ShipTimerPage(): JSX.Element {
           <div className={styles.control}>
             <label>Sort</label>
             <div className={styles.toggleGroup}>
-              <button type="button" className={sortMode === "ship" ? styles.active : ""} onClick={() => setSortMode("ship")}>
+              <button type="button" className={sortMode === "ship" ? styles.active : ""} onClick={() => editSortMode("ship")}>
                 Ship (A→Z)
               </button>
-              <button type="button" className={sortMode === "return" ? styles.active : ""} onClick={() => setSortMode("return")}>
+              <button type="button" className={sortMode === "return" ? styles.active : ""} onClick={() => editSortMode("return")}>
                 Earliest return
               </button>
             </div>
@@ -970,6 +1053,15 @@ export default function ShipTimerPage(): JSX.Element {
           </div>
         ) : (
           <div className={styles.summary}>Enter a valid launch time to compute return schedule.</div>
+        )}
+        {launchDate && (
+          <div className={styles.legend} aria-label="Return time colors">
+            <span>Returns:</span>
+            <span className={styles.legendSwatch} style={{ background: timeColor(0, darkMode) }} /> just after you wake
+            <span className={styles.legendSwatch} style={{ background: timeColor(0.5, darkMode) }} /> midday
+            <span className={styles.legendSwatch} style={{ background: timeColor(1, darkMode) }} /> near bedtime
+            <span className={`${styles.legendSwatch} ${styles.legendSwatchSleep}`} /> while you sleep
+          </div>
         )}
 
         <div className={styles.tableWrap}>

@@ -72,6 +72,29 @@
   font-size: 12px;
 }
 
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  margin: 0 0 8px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.legendSwatch {
+  display: inline-block;
+  width: 14px;
+  height: 10px;
+  margin-left: 6px;
+  border-radius: 3px;
+  border: 1px solid var(--line);
+}
+
+.legendSwatchSleep {
+  background: var(--sleep-bad-bg);
+}
+
 .tableWrap {
   overflow-x: auto;
 }

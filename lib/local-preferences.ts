@@ -15,7 +15,9 @@ export const LOCAL_PREF_KEYS = {
   plannerVirtueTankEdits: "eggincutils-planner-virtue-tank-edits",
   plannerFastMode: "eggincutils-planner-fast-mode",
   plannerIncludeDubcap: "eggincutils-planner-include-dubcap",
+  // Bedtime and wake-up ({ on, bedMinutes, wakeMinutes }); the ship timer shares the times.
   plannerSleep: "eggincutils-planner-sleep",
+  shipTimerSettings: "eggincutils-ship-timer-settings",
   plannerInventorySource: "eggincutils-planner-inventory-source",
   craftInventorySource: "eggincutils-craft-inventory-source",
   craftIncludeInventoryFragments: "eggincutils-craft-include-inventory-fragments",
@@ -29,6 +31,8 @@ export const LOCAL_PREF_KEYS = {
   craftPrePlanSends: "eggincutils-craft-pre-plan-sends",
   craftIncludeInFlight: "eggincutils-craft-include-in-flight",
   craftGoalRows: "eggincutils-craft-goal-rows",
+  craftKeepScarce: "eggincutils-craft-keep-scarce",
+  craftGeBudget: "eggincutils-craft-ge-budget",
   plannerIncludeInventoryRare: "eggincutils-planner-include-inventory-rare",
   plannerIncludeInventoryEpic: "eggincutils-planner-include-inventory-epic",
   plannerIncludeInventoryLegendary: "eggincutils-planner-include-inventory-legendary",

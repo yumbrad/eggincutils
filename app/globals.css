@@ -364,6 +364,15 @@ button:disabled {
   max-width: 100%;
 }
 
+.tool-card-question {
+  margin: 0 0 6px;
+  font-weight: 700;
+}
+
+.home-intro {
+  margin: 6px 0 0;
+}
+
 .subtle-info-link {
   cursor: pointer;
   color: var(--xmuted);

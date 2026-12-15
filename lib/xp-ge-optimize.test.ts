@@ -284,3 +284,40 @@ describe("auto-craft XP", () => {
     expect(checked).toBeGreaterThan(50);
   });
 });
+
+describe("GE budget", () => {
+  const snapshot = () =>
+    JSON.parse(
+      fs.readFileSync(path.join(process.cwd(), "benchmarks/mission-craft-planner/profile-snapshot-benchmark.json"), "utf8")
+    ) as { profile: { inventory: Record<string, number>; craftCounts: Record<string, number> } };
+
+  it("keeps the Max XP plan within the budget and uses most of it", async () => {
+    const highs = await realHighs();
+    const { inventory, craftCounts } = snapshot().profile;
+    const unlimited = optimizeCrafts(highs, inventory, craftCounts);
+    const budget = Math.round(unlimited.totalCost / 4);
+    const capped = optimizeCrafts(highs, inventory, craftCounts, false, {}, { geBudget: budget });
+    expect(capped.infeasible).toBeFalsy();
+    expect(capped.totalCost).toBeLessThanOrEqual(budget);
+    expect(capped.totalCost).toBeGreaterThan(budget * 0.9);
+    expect(capped.totalXp).toBeGreaterThan(0);
+    expect(capped.totalXp).toBeLessThan(unlimited.totalXp);
+    // A budget the plan doesn't reach changes nothing.
+    const roomy = optimizeCrafts(highs, inventory, craftCounts, false, {}, { geBudget: unlimited.totalCost * 2 });
+    expect(roomy.totalXp).toBe(unlimited.totalXp);
+  }, 60_000);
+
+  it("stops the GE efficiency walk at the craft that would go over", () => {
+    const inventory = { puzzle_cube_1: 400, tungsten_ankh_1: 400 };
+    const rows = [
+      { artifact: "puzzle_cube_2", mode: "direct" as const, referenceXpPerGe: 2 },
+      { artifact: "tungsten_ankh_2", mode: "direct" as const, referenceXpPerGe: 1 },
+    ];
+    const unlimited = simulateGeEfficiencyPlan(inventory, {}, rows, 0);
+    const budget = Math.round(unlimited.totalCost / 3);
+    const capped = simulateGeEfficiencyPlan(inventory, {}, rows, 0, false, budget);
+    expect(capped.totalCost).toBeLessThanOrEqual(budget);
+    expect(capped.totalCost).toBeGreaterThan(0);
+    expect(capped.totalXp).toBeLessThan(unlimited.totalXp);
+  });
+});

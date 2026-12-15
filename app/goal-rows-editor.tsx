@@ -111,7 +111,7 @@ export default function GoalRowsEditor({
   newRowItemId,
   copyLastRowItem = true,
   emptyRowLabel = "Choose an item",
-  addLabel = "Add target",
+  addLabel = "Add goal",
   copiesTitle = DEFAULT_COPIES_TITLE,
   craftCountTitle = DEFAULT_CRAFT_COUNT_TITLE,
   craftCountPendingText = "craft count loads with your profile",
@@ -454,7 +454,7 @@ export default function GoalRowsEditor({
                     value={filter}
                     onChange={(event) => setFilter(event.target.value)}
                     onKeyDown={onFilterKeyDown}
-                    placeholder="Filter artifacts"
+                    placeholder="Find an item"
                     autoComplete="off"
                     className={styles.targetPickerInput}
                     role="combobox"

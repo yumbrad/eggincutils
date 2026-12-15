@@ -16,6 +16,8 @@ export interface CraftRequirements {
   keepCopies?: Record<string, number>;
   /** Least crafts of each artifact (craft-count goals): a lower bound on its craft count. */
   minCrafts?: Record<string, number>;
+  /** Most GE the plan may spend, every craft at its discount; absent means no limit. */
+  geBudget?: number;
 }
 
 export interface CraftModeMetrics {
@@ -139,6 +141,9 @@ const HIGHS_SOLVE_OPTIONS = {
   presolve: "on",
 };
 
+/** Re-solves a GE budget gets at most, each giving the model the budget its last plan left unspent. */
+const GE_BUDGET_PASSES = 5;
+
 export function optimizeCrafts(
   highs: Highs,
   inventory: Inventory,
@@ -147,7 +152,73 @@ export function optimizeCrafts(
   craftLimits: CraftLimits = {},
   requirements: CraftRequirements = {}
 ): Solution {
-  const problem = getProblem(inventory, craftLimits, requirements);
+  const budget = requirements.geBudget;
+  if (budget == null || !Number.isFinite(budget)) {
+    return solveCraftsOnce(highs, inventory, craftCounts, saleEnabled, craftLimits, requirements);
+  }
+  // A craft's price falls with each one made, so the model prices every craft
+  // at its item's next price: its plan never costs more than it thinks. Then
+  // each pass hands the model what the last plan really left unspent, and
+  // keeps the best plan that stays within the budget.
+  const geBudget = Math.max(0, budget);
+  let modelBudget = geBudget;
+  let best: Solution | null = null;
+  for (let pass = 0; pass < GE_BUDGET_PASSES; pass += 1) {
+    const solution = solveCraftsOnce(highs, inventory, craftCounts, saleEnabled, craftLimits, requirements, modelBudget);
+    if (solution.infeasible || solution.totalCost > geBudget) {
+      return best ?? solution;
+    }
+    if (!best || solution.totalXp > best.totalXp) {
+      best = solution;
+    }
+    const unspent = geBudget - solution.totalCost;
+    const estimated = nextCraftPriceTotal(solution, craftCounts, saleEnabled);
+    if (unspent < 1 || estimated - solution.totalCost < 1) {
+      break;
+    }
+    modelBudget += unspent;
+  }
+  return best!;
+}
+
+/** What a plan costs at each item's next-craft price: the model's (high) estimate. */
+function nextCraftPriceTotal(solution: Solution, craftCounts: CraftCounts, saleEnabled: boolean): number {
+  let total = 0;
+  for (const [artifact, craft] of Object.entries(solution.crafts)) {
+    total += craft.count * nextCraftPrice(artifact, craftCounts, saleEnabled);
+  }
+  return total;
+}
+
+/** One craft's GE price after this many all-time crafts of the item, and its discount off the base price. */
+export function craftPriceAt(
+  artifact: string,
+  craftCount: number,
+  saleEnabled: boolean
+): { discountedCost: number; discountPercent: number } {
+  const recipe = recipes[artifact];
+  return recipe ? getDiscountedCost(recipe.cost, craftCount, saleEnabled) : { discountedCost: 0, discountPercent: 0 };
+}
+
+function nextCraftPrice(artifact: string, craftCounts: CraftCounts, saleEnabled: boolean): number {
+  const recipe = recipes[artifact];
+  return recipe ? getDiscountedCost(recipe.cost, craftCounts[artifact] || 0, saleEnabled).discountedCost : 0;
+}
+
+function solveCraftsOnce(
+  highs: Highs,
+  inventory: Inventory,
+  craftCounts: CraftCounts,
+  saleEnabled: boolean,
+  craftLimits: CraftLimits,
+  requirements: CraftRequirements,
+  modelBudget?: number
+): Solution {
+  const budgetRow =
+    modelBudget == null
+      ? null
+      : { limit: modelBudget, price: (artifact: string) => nextCraftPrice(artifact, craftCounts, saleEnabled) };
+  const problem = getProblem(inventory, craftLimits, requirements, budgetRow);
   const solution = highs.solve(problem, HIGHS_SOLVE_OPTIONS);
 
   const result: Solution = {
@@ -185,7 +256,9 @@ export function simulateGeEfficiencyPlan(
   craftCounts: CraftCounts = {},
   rows: GeEfficiencyPlanRowInput[],
   minXpPerGe: number,
-  saleEnabled: boolean = false
+  saleEnabled: boolean = false,
+  /** Most GE the walk may spend; a row stops at the craft that would go over, and later rows get what's left. */
+  geBudget?: number
 ): GeEfficiencyPlanResult {
   let simulationInventory = cloneCountMap(inventory);
   let simulationCraftCounts = cloneCountMap(craftCounts);
@@ -215,7 +288,8 @@ export function simulateGeEfficiencyPlan(
       simulationCraftCounts,
       row.artifact,
       row.mode === "auto",
-      saleEnabled
+      saleEnabled,
+      geBudget == null || !Number.isFinite(geBudget) ? undefined : Math.max(0, geBudget - totalCost)
     );
 
     simulationInventory = simulated.inventory;
@@ -945,7 +1019,9 @@ function simulateCraftModeWithState(
   craftCounts: Record<string, number>,
   artifact: string,
   allowAutocraft: boolean,
-  saleEnabled: boolean
+  saleEnabled: boolean,
+  /** Stop before the craft that would take the run's cost past this. */
+  maxCost?: number
 ): {
   count: number;
   cost: number;
@@ -977,7 +1053,7 @@ function simulateCraftModeWithState(
         attemptXp += xp;
       }
     );
-    if (!didCraft) {
+    if (!didCraft || (maxCost != null && totalCost + attemptCost > maxCost)) {
       break;
     }
     simulationInventory = attemptInventory;
@@ -1075,7 +1151,12 @@ function applyCraftingSale(cost: number, saleEnabled: boolean): number {
   return Math.max(0, Math.floor(cost * CRAFTING_SALE_FACTOR));
 }
 
-function getProblem(inventory: Inventory, craftLimits: CraftLimits = {}, requirements: CraftRequirements = {}): string {
+function getProblem(
+  inventory: Inventory,
+  craftLimits: CraftLimits = {},
+  requirements: CraftRequirements = {},
+  budgetRow: { limit: number; price: (artifact: string) => number } | null = null
+): string {
   const lines: string[] = [];
   const artifacts = Object.keys(recipes).sort();
   const cappedArtifacts = Object.entries(craftLimits)
@@ -1096,6 +1177,16 @@ function getProblem(inventory: Inventory, craftLimits: CraftLimits = {}, require
   }
   for (const [artifact, limit] of cappedArtifacts) {
     lines.push(`  craft_limit_${artifact}: ${artifact} <= ${limit}`);
+  }
+  if (budgetRow) {
+    const terms = artifacts
+      .filter((artifact) => recipes[artifact])
+      .map((artifact) => [artifact, budgetRow.price(artifact)] as const)
+      .filter(([, price]) => price > 0)
+      .map(([artifact, price]) => `${price} ${artifact}`);
+    if (terms.length > 0) {
+      lines.push(`  ge_budget: ${terms.join(" + ")} <= ${Math.max(0, Math.floor(budgetRow.limit))}`);
+    }
   }
 
   lines.push("Bounds");

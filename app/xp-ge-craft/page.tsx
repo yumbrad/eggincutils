@@ -20,6 +20,7 @@ import {
 } from "../../lib/craft-reservations";
 import {
   buildTargetOptions,
+  goalRowMode,
   MAX_TARGET_QUANTITY,
   MAX_TARGET_ROWS,
   newTargetRowId,
@@ -35,7 +36,7 @@ import {
 } from "../../lib/goal-rows";
 import { afxIdToTargetFamilyName, itemIdToCanonicalKey } from "../../lib/item-utils";
 import { SEND_DURATIONS, SEND_SHIPS, SEND_TARGET_OPTIONS, SEND_UNTARGETED_ONLY_SHIPS, type SendDurationType } from "../../lib/ship-sends";
-import { recipes } from "../../lib/recipes";
+import { recipes, SCARCE_INGREDIENT_KEYS } from "../../lib/recipes";
 import {
   LOCAL_PREF_KEYS,
   readFirstStoredString,
@@ -77,6 +78,8 @@ import GoalRowsEditor from "../goal-rows-editor";
 import ProfileCustomizer, { useProfileOverrides } from "../profile-customizer";
 import { profileOverrideCount, type ProfileOverrides, type ProfileSummary } from "../../lib/profile-overrides";
 import { shipDisplayName as titleCaseShip } from "../../lib/ship-data";
+import HelpTip from "../help-tip";
+import CraftCounts from "./craft-counts";
 import styles from "./page.module.css";
 
 type SortKey = "xpPerGe" | "xp" | "tierXpPerGe" | "familyTier" | "name";
@@ -212,6 +215,8 @@ type SolveInputs = {
   craftCounts: Record<string, number>;
   sale: boolean;
   limits: CraftLimits;
+  /** GE budget, or null for none. */
+  budget: number | null;
   /** What goals ask of the plan (goalPlanKey). */
   goalKey: string;
 };
@@ -364,7 +369,8 @@ function solveForGoals(
   craftingXp: number,
   saleEnabled: boolean,
   craftLimits: CraftLimits,
-  goals: CraftReservationGoal[]
+  goals: CraftReservationGoal[],
+  geBudget: number | null
 ): { solution: Solution; goalPlan: SolvedGoalPlan } {
   const { solution, ...goalPlan } = optimizeCraftsForGoals(
     highs,
@@ -372,9 +378,37 @@ function solveForGoals(
     craftCounts,
     saleEnabled,
     craftLimits,
-    resolveShinyGoals(goals, craftCounts, craftingXp)
+    resolveShinyGoals(goals, craftCounts, craftingXp),
+    geBudget ?? undefined
   );
   return { solution, goalPlan: { ...goalPlan, goalKey: goalPlanKey(goalPlan.reservations) } };
+}
+
+/**
+ * "Keep gold, geodes and titanium": hold-only goals for every copy owned, after
+ * the goal rows so a row that needs some (a Gusset's gold) takes it first.
+ * Their T1s only drop, so holding every tier also stops the plan crafting them.
+ */
+function scarceKeepGoals(inventory: Record<string, number>): CraftReservationGoal[] {
+  return SCARCE_INGREDIENT_KEYS.flatMap((itemKey) => {
+    const owned = Math.floor(Math.max(0, Number(inventory[itemKey]) || 0));
+    return owned > 0 ? [{ itemId: itemKey, quantity: owned, craftLater: true }] : [];
+  });
+}
+
+/** "5M", "1.2B", "250k" or a plain number, as GE; null when blank or not a number. */
+function parseGeAmount(input: string): number | null {
+  const match = input.trim().replace(/,/g, "").match(/^(\d+(?:\.\d+)?)\s*([kmbt])?$/i);
+  if (!match) {
+    return null;
+  }
+  const scale = { k: 1e3, m: 1e6, b: 1e9, t: 1e12 }[(match[2] || "").toLowerCase() as "k" | "m" | "b" | "t"] ?? 1;
+  return Math.round(Number(match[1]) * scale);
+}
+
+/** "5M", "1.2B": a GE amount for a label. */
+function formatCompactGe(amount: number): string {
+  return new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 2 }).format(amount);
 }
 
 function addCountMaps(base: Record<string, number>, extra: Record<string, number>): Record<string, number> {
@@ -452,12 +486,15 @@ function goalCopiesBreakdownText(goal: CraftGoalReservation, owned: number, owne
 function GoalReservationLine({
   goal,
   blocked,
+  budgetSet,
   owned,
   ownedExpected,
 }: {
   goal: CraftGoalReservation | undefined;
-  /** Max-craft limits stop the plan crafting it, so it holds everything it takes. */
+  /** Max-craft limits (or the GE budget) stop the plan crafting it, so it holds everything it takes. */
   blocked: boolean;
+  /** A GE budget is set, so it may be what blocks the goal. */
+  budgetSet: boolean;
   /** Whole copies of the goal's artifact in the plan's inventory. */
   owned: number;
   /** How many of those are expected drops (ships in the air, pre-plan sends). */
@@ -487,7 +524,11 @@ function GoalReservationLine({
         <span className={styles.goalCovered}>Covered</span>
       )}
       {breakdown && <span className={styles.goalKeeps}>{breakdown}</span>}
-      {blocked && !goal.craftLater && <span className={styles.goalShort}>Max-craft limits block it, so it holds its items</span>}
+      {blocked && !goal.craftLater && (
+        <span className={styles.goalShort}>
+          {budgetSet ? "Max-craft limits or the GE budget block it" : "Max-craft limits block it"}, so it holds its items
+        </span>
+      )}
       {goal.craftLater && <span className={styles.goalKeeps}>Not crafted in this plan</span>}
       {planText && <span className={styles.goalKeeps}>{planText}</span>}
       {holdsList && (
@@ -512,7 +553,9 @@ async function getOptimalCrafts(
   prePlanSends: PrePlanSendRow[],
   includeInFlight: boolean,
   goals: CraftReservationGoal[],
-  profileOverrides: ProfileOverrides
+  profileOverrides: ProfileOverrides,
+  keepScarce: boolean,
+  geBudget: number | null
 ): Promise<OptimizePayload> {
   const body = {
     eid,
@@ -556,7 +599,16 @@ async function getOptimalCrafts(
   const craftingXp = Math.max(0, Math.floor(data.craftingXp || 0));
   // Goals are crafted in the plan as far as inventory allows; their unfinishable remainders are held back.
   return {
-    ...solveForGoals(highs, inventory, craftCounts, craftingXp, saleEnabled, craftLimits, goals),
+    ...solveForGoals(
+      highs,
+      inventory,
+      craftCounts,
+      craftingXp,
+      saleEnabled,
+      craftLimits,
+      keepScarce ? [...goals, ...scarceKeepGoals(inventory)] : goals,
+      geBudget
+    ),
     inventory,
     craftCounts,
     craftingXp,
@@ -1077,11 +1129,14 @@ function trimFixed(value: number): string {
 function CraftingXpSummaryBox({
   currentXp,
   planXp,
+  planLabel,
   zoomMode,
   onZoomModeChange,
 }: {
   currentXp: number | null;
   planXp: number;
+  /** Which plan the "after" line follows: the two tables reach different levels. */
+  planLabel: string;
   zoomMode: CraftingXpZoomMode;
   onZoomModeChange: (mode: CraftingXpZoomMode) => void;
 }): JSX.Element | null {
@@ -1121,7 +1176,7 @@ function CraftingXpSummaryBox({
         <strong title={getCraftingLevelTooltip(safeCurrentXp)}>{formatCraftingLevelLine(safeCurrentXp)}</strong>
       </div>
       <div className={styles.craftingXpLine}>
-        <span>Post plan</span>
+        <span>{planLabel}</span>
         <strong>{formatCraftingLevelLine(postPlanXp)}</strong>
       </div>
       <div className={styles.craftingXpProgress} aria-label={`Post-plan progress to level ${postProgress.level + 1}`}>
@@ -1605,7 +1660,8 @@ export default function XpGeCraftPage(): JSX.Element {
   // The backup's own values from the last calculate, and the overrides it used.
   const [realProfileSummary, setRealProfileSummary] = useState<{ eid: string; summary: ProfileSummary } | null>(null);
   const [calculatedOverridesKey, setCalculatedOverridesKey] = useState<string | null>(null);
-  const [includeSlotted, setIncludeSlotted] = useState<boolean>(true);
+  // Off by default, as in the Artifact Attainment Planner (one shared setting): the game only crafts with loose stones.
+  const [includeSlotted, setIncludeSlotted] = useState<boolean>(false);
   const [includeFragments, setIncludeFragments] = useState<boolean>(true);
   const [includeRare, setIncludeRare] = useState<boolean>(false);
   const [includeEpic, setIncludeEpic] = useState<boolean>(false);
@@ -1637,6 +1693,22 @@ export default function XpGeCraftPage(): JSX.Element {
   const [lastSolvedPrePlanSignature, setLastSolvedPrePlanSignature] = useState<string | null>(null);
   // Count expected loot from ships in the air (off: plan with what's in hand).
   const [includeInFlight, setIncludeInFlight] = useState<boolean>(false);
+  // Keep gold, geodes and titanium out of XP crafts (on by default: legendaries need them).
+  const [keepScarce, setKeepScarce] = useState<boolean>(true);
+  // GE budget: what's typed, and what the plans use (applied after a pause, like goal edits).
+  const [geBudgetInput, setGeBudgetInput] = useState<string>("");
+  const [appliedGeBudget, setAppliedGeBudget] = useState<number | null>(null);
+  // The backup read's inputs at the last Calculate: changing one leaves the shown plan stale.
+  const [calculatedReadKey, setCalculatedReadKey] = useState<string | null>(null);
+  const currentReadKey = JSON.stringify([
+    eid.trim(),
+    includeSlotted,
+    includeFragments,
+    includeRare,
+    includeEpic,
+    includeLegendary,
+    inventorySource,
+  ]);
   const [lastInFlight, setLastInFlight] = useState<InFlightResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(false);
@@ -1687,6 +1759,12 @@ export default function XpGeCraftPage(): JSX.Element {
     const savedCraftingSale = readStoredBoolean(SHARED_CRAFTING_SALE_KEYS);
     if (savedCraftingSale != null) {
       setCraftingSale(savedCraftingSale);
+    }
+    setKeepScarce(readStoredBoolean([LOCAL_PREF_KEYS.craftKeepScarce]) ?? true);
+    const savedGeBudget = parseGeAmount(readFirstStoredString([LOCAL_PREF_KEYS.craftGeBudget]) || "");
+    if (savedGeBudget != null) {
+      setGeBudgetInput(savedGeBudget.toLocaleString());
+      setAppliedGeBudget(savedGeBudget);
     }
     const savedInventorySource = readFirstStoredString([LOCAL_PREF_KEYS.craftInventorySource]);
     if (savedInventorySource === "main" || savedInventorySource === "virtue") {
@@ -1753,6 +1831,25 @@ export default function XpGeCraftPage(): JSX.Element {
     if (!prefsLoaded) {
       return;
     }
+    writeStoredBoolean([LOCAL_PREF_KEYS.craftKeepScarce], keepScarce);
+    writeStoredString([LOCAL_PREF_KEYS.craftGeBudget], appliedGeBudget == null ? "" : String(appliedGeBudget));
+  }, [keepScarce, appliedGeBudget, prefsLoaded]);
+
+  // A budget edit applies after a pause, so the plans don't re-solve on every keystroke.
+  useEffect(() => {
+    const parsed = parseGeAmount(geBudgetInput);
+    const next = geBudgetInput.trim() === "" ? null : parsed;
+    if (geBudgetInput.trim() !== "" && parsed == null) {
+      return;
+    }
+    const timer = window.setTimeout(() => setAppliedGeBudget(next), 600);
+    return () => window.clearTimeout(timer);
+  }, [geBudgetInput]);
+
+  useEffect(() => {
+    if (!prefsLoaded) {
+      return;
+    }
     try {
       writeStoredString([LOCAL_PREF_KEYS.craftInventorySource], inventorySource);
     } catch {
@@ -1814,13 +1911,18 @@ export default function XpGeCraftPage(): JSX.Element {
   }, [goalsKey, appliedGoalsKey]);
 
   const appliedGoals = useMemo(() => parseGoalsKey(appliedGoalsKey), [appliedGoalsKey]);
+  // The goals the plans solve with: the rows, then holds for kept gold, geodes and titanium.
+  const solveGoals = useMemo(
+    () => (keepScarce && planSourceInventory ? [...appliedGoals, ...scarceKeepGoals(planSourceInventory)] : appliedGoals),
+    [appliedGoals, keepScarce, planSourceInventory]
+  );
   // What goals ask of the plan, from exactly the inventory it optimizes over.
   const planReservations = useMemo(
     () =>
       planSourceInventory
-        ? reservationsFor(planSourceInventory, planSourceCraftCounts, planSourceCraftingXp ?? 0, appliedGoals)
+        ? reservationsFor(planSourceInventory, planSourceCraftCounts, planSourceCraftingXp ?? 0, solveGoals)
         : null,
-    [planSourceInventory, planSourceCraftCounts, planSourceCraftingXp, appliedGoals]
+    [planSourceInventory, planSourceCraftCounts, planSourceCraftingXp, solveGoals]
   );
   const planGoalKey = useMemo(() => goalPlanKey(planReservations), [planReservations]);
   // Per-row keeps and status for the goal rows as they are now (no solve needed).
@@ -1848,6 +1950,7 @@ export default function XpGeCraftPage(): JSX.Element {
       last.craftCounts === planSourceCraftCounts &&
       last.sale === craftingSale &&
       last.limits === appliedCraftLimits &&
+      last.budget === appliedGeBudget &&
       last.goalKey === planGoalKey
     ) {
       return;
@@ -1857,6 +1960,7 @@ export default function XpGeCraftPage(): JSX.Element {
       craftCounts: planSourceCraftCounts,
       sale: craftingSale,
       limits: appliedCraftLimits,
+      budget: appliedGeBudget,
       goalKey: planGoalKey,
     };
     const solved = solveForGoals(
@@ -1866,11 +1970,22 @@ export default function XpGeCraftPage(): JSX.Element {
       planSourceCraftingXp ?? 0,
       craftingSale,
       appliedCraftLimits,
-      appliedGoals
+      solveGoals,
+      appliedGeBudget
     );
     setSolution(solved.solution);
     setSolvedGoalPlan(solved.goalPlan);
-  }, [highs, planSourceCraftCounts, planSourceCraftingXp, planSourceInventory, craftingSale, appliedCraftLimits, planGoalKey, appliedGoals]);
+  }, [
+    highs,
+    planSourceCraftCounts,
+    planSourceCraftingXp,
+    planSourceInventory,
+    craftingSale,
+    appliedCraftLimits,
+    appliedGeBudget,
+    planGoalKey,
+    solveGoals,
+  ]);
 
   const keepsForGoals = planReservations != null;
   const baselineCurrent =
@@ -1878,7 +1993,8 @@ export default function XpGeCraftPage(): JSX.Element {
     planBaseline.inventory === planSourceInventory &&
     planBaseline.craftCounts === planSourceCraftCounts &&
     planBaseline.sale === craftingSale &&
-    planBaseline.limits === appliedCraftLimits
+    planBaseline.limits === appliedCraftLimits &&
+    planBaseline.budget === appliedGeBudget
       ? planBaseline
       : null;
 
@@ -1886,16 +2002,24 @@ export default function XpGeCraftPage(): JSX.Element {
     if (!highs || !planSourceInventory || !keepsForGoals || baselineCurrent) {
       return;
     }
-    const baseline = optimizeCrafts(highs, planSourceInventory, planSourceCraftCounts, craftingSale, appliedCraftLimits);
+    const baseline = optimizeCrafts(
+      highs,
+      planSourceInventory,
+      planSourceCraftCounts,
+      craftingSale,
+      appliedCraftLimits,
+      appliedGeBudget != null ? { geBudget: appliedGeBudget } : {}
+    );
     setPlanBaseline({
       inventory: planSourceInventory,
       craftCounts: planSourceCraftCounts,
       sale: craftingSale,
       limits: appliedCraftLimits,
+      budget: appliedGeBudget,
       totalXp: baseline.totalXp,
       crafts: plannedCraftCounts(baseline),
     });
-  }, [highs, planSourceInventory, planSourceCraftCounts, craftingSale, appliedCraftLimits, keepsForGoals, baselineCurrent]);
+  }, [highs, planSourceInventory, planSourceCraftCounts, craftingSale, appliedCraftLimits, appliedGeBudget, keepsForGoals, baselineCurrent]);
 
   // Import reads the planner goals for the inventory the goals reserve from.
   const goalImportSource = planSourceInventory ? planInventorySource : inventorySource;
@@ -1938,6 +2062,10 @@ export default function XpGeCraftPage(): JSX.Element {
       // Calculate uses the goal rows as they are now, without waiting out the edit pause.
       const nextGoals = goalRowsToReservationGoals(goalRows);
       setAppliedGoalsKey(JSON.stringify(nextGoals));
+      const readKey = currentReadKey;
+      // Calculate uses the budget as typed, without waiting out the edit pause.
+      const nextGeBudget = geBudgetInput.trim() === "" ? null : parseGeAmount(geBudgetInput) ?? appliedGeBudget;
+      setAppliedGeBudget(nextGeBudget);
       const result = await getOptimalCrafts(
         highs,
         eid,
@@ -1950,13 +2078,16 @@ export default function XpGeCraftPage(): JSX.Element {
         prePlanSends,
         includeInFlight,
         nextGoals,
-        profileOverrides
+        profileOverrides,
+        keepScarce,
+        nextGeBudget
       );
       lastSolveRef.current = {
         inventory: result.inventory,
         craftCounts: result.craftCounts,
         sale: craftingSale,
         limits: nextLimits,
+        budget: nextGeBudget,
         goalKey: result.goalPlan.goalKey,
       };
       setSolution(result.solution);
@@ -1971,6 +2102,7 @@ export default function XpGeCraftPage(): JSX.Element {
       setLastInFlight(result.inFlight);
       setRealProfileSummary(result.realProfile ? { eid: eid.trim(), summary: result.realProfile } : null);
       setCalculatedOverridesKey(JSON.stringify(profileOverrides));
+      setCalculatedReadKey(readKey);
       setShipStars(result.shipLevels.length > 0 ? result.shipLevels : null);
     } catch (caughtError) {
       const message = caughtError instanceof Error ? caughtError.message : "Unable to load inventory.";
@@ -2062,6 +2194,7 @@ export default function XpGeCraftPage(): JSX.Element {
         (lastInFlight != null && lastInFlight.included !== includeInFlight))
   );
   const inFlightCount = lastInFlight?.missionCount ?? null;
+  const readInputsStale = Boolean(solution && calculatedReadKey != null && calculatedReadKey !== currentReadKey);
   // Row results only describe the rows they were calculated for.
   const prePlanRowResults =
     lastPrePlanResult && lastSolvedPrePlanSignature === currentPrePlanSignature ? lastPrePlanResult.rows || null : null;
@@ -2294,7 +2427,9 @@ export default function XpGeCraftPage(): JSX.Element {
             referenceXpPerGe: row.xpPerGe,
           })),
           minEfficiencyXpPerGe,
-          craftingSale
+          craftingSale,
+          // Goal crafts come first and spend from the same budget.
+          appliedGeBudget == null ? undefined : Math.max(0, appliedGeBudget - (goalCrafts?.cost ?? 0))
         )
       : null;
   const geEfficiencyTotals =
@@ -2414,14 +2549,15 @@ export default function XpGeCraftPage(): JSX.Element {
   const shortGoalCount =
     goalRowReservations?.goals.filter((goal) => goal.itemKey && Object.keys(goal.short).length > 0).length ?? 0;
   const goalsSummary =
-    goalCount === 0
+    goalCount === 0 && !keepScarce
       ? "None"
       : [
-          `${goalCount} goal${goalCount === 1 ? "" : "s"}`,
-          goalRowReservations
+          goalCount > 0 ? `${goalCount} goal${goalCount === 1 ? "" : "s"}` : null,
+          goalCount > 0 && goalRowReservations
             ? `uses ${goalRowReservations.totalReserved.toLocaleString()} item${goalRowReservations.totalReserved === 1 ? "" : "s"}`
             : null,
-          shortGoalCount > 0 ? `${shortGoalCount} short` : null,
+          goalCount > 0 && shortGoalCount > 0 ? `${shortGoalCount} short` : null,
+          keepScarce ? "keeps gold, geodes, titanium" : null,
         ]
           .filter(Boolean)
           .join(" · ");
@@ -2446,6 +2582,21 @@ export default function XpGeCraftPage(): JSX.Element {
   function updateGoalRows(update: (rows: PlannerTargetRow[]) => PlannerTargetRow[]): void {
     setGoalRows(update);
     setGoalImportNote(null);
+  }
+
+  /** Craft counts' Aim for: a craft-count goal for the item, or its existing one moved to this count. */
+  function aimForCraftCount(itemId: string, count: number): void {
+    updateGoalRows((rows) => {
+      const current = rows.filter((row) => row.itemId);
+      const existing = current.find((row) => row.itemId === itemId && goalRowMode(row) === "crafts");
+      if (existing) {
+        return current.map((row) => (row === existing ? { ...row, quantityInput: String(count) } : row));
+      }
+      if (current.length >= MAX_TARGET_ROWS) {
+        return rows;
+      }
+      return [...current, { id: newTargetRowId(), itemId, quantityInput: String(count), craftGoal: true }];
+    });
   }
 
   function importPlannerGoals(): void {
@@ -2498,10 +2649,9 @@ export default function XpGeCraftPage(): JSX.Element {
           <div className="brand-copy">
             <h1 className="brand-title">{XP_GE_CRAFT_COPY.title}</h1>
             <p className="muted brand-subtitle">{XP_GE_CRAFT_COPY.subtitle}</p>
-            <details className="info-disclosure">
-              <summary className="subtle-info-link">More info</summary>
-              <p className="muted">{XP_GE_CRAFT_COPY.longDescription}</p>
-            </details>
+            <Link href={XP_GE_CRAFT_COPY.howHref} className="subtle-info-link">
+              How it works
+            </Link>
           </div>
           <Link href="/" className="brand-home-link" aria-label="Back to main menu" title="Back to main menu">
             <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
@@ -2545,7 +2695,14 @@ export default function XpGeCraftPage(): JSX.Element {
               />
             </div>
             <fieldset className={styles.ingredientSourceGroup}>
-              <legend>Include as ingredients</legend>
+              <legend>
+                Include as ingredients{" "}
+                <HelpTip label="Include as ingredients" more="/how-it-works#shiny">
+                  What the plan may craft with. Rare, Epic and Legendary are shiny copies, off by default: they&apos;re usually
+                  worth keeping, and the game only crafts with one after you demote it. Slotted counts stones set in your
+                  artifacts, which you&apos;d have to take out.
+                </HelpTip>
+              </legend>
               <label className={styles.inputCheckbox} title="Count rare shiny artifacts as ingredients (demote them in game first)">
                 <input type="checkbox" checked={includeRare} onChange={(event) => setIncludeRare(event.target.checked)} />
                 Rare
@@ -2585,14 +2742,43 @@ export default function XpGeCraftPage(): JSX.Element {
                 Stone fragments
               </label>
             </fieldset>
-            <label className={`${styles.inputCheckbox} ${styles.saleCheckbox}`}>
+            <span className={styles.saleField}>
+              <label className={`${styles.inputCheckbox} ${styles.saleCheckbox}`}>
+                <input
+                  type="checkbox"
+                  checked={craftingSale}
+                  onChange={(event) => setCraftingSale(event.target.checked)}
+                />
+                30% off crafting sale
+              </label>
+              <HelpTip label="30% off crafting sale" more="/how-it-works#crafting">
+                Tick it while a crafting sale is on: 30% off every craft for a day, every other Sunday. The plan reprices at
+                once.
+              </HelpTip>
+            </span>
+            <span className={styles.budgetField}>
+              <label htmlFor="craft-ge-budget">GE budget</label>
               <input
-                type="checkbox"
-                checked={craftingSale}
-                onChange={(event) => setCraftingSale(event.target.checked)}
+                id="craft-ge-budget"
+                className={styles.budgetInput}
+                inputMode="decimal"
+                placeholder="no limit"
+                value={geBudgetInput}
+                data-invalid={geBudgetInput.trim() !== "" && parseGeAmount(geBudgetInput) == null ? "1" : undefined}
+                onChange={(event) => setGeBudgetInput(event.target.value)}
+                onBlur={() => {
+                  const parsed = parseGeAmount(geBudgetInput);
+                  if (parsed != null) {
+                    setGeBudgetInput(parsed.toLocaleString());
+                  }
+                }}
               />
-              30% off crafting sale
-            </label>
+              <HelpTip label="GE budget" more="/how-it-works#xp">
+                The most GE both plans may spend, goal crafts included: type 5M, 1.2B or a plain number, or leave it blank
+                for no limit. Max XP finds the most XP within it; Max GE Efficiency crafts its best rows until the next
+                craft would go over.
+              </HelpTip>
+            </span>
             <div className={styles.inputField}>
               <label htmlFor="craft-inventory-source">Inventory source</label>
               <select
@@ -2607,6 +2793,9 @@ export default function XpGeCraftPage(): JSX.Element {
             <button onClick={runOptimize} disabled={isLoading}>
               {isLoading ? "Calculating..." : "Calculate"}
             </button>
+            {readInputsStale && !isLoading && (
+              <span className={styles.prePlanStaleText}>Settings changed: Calculate to update the plan</span>
+            )}
           </div>
 
           <details
@@ -2828,6 +3017,16 @@ export default function XpGeCraftPage(): JSX.Element {
             </summary>
             <div className={`${styles.prePlanDrawerBody} ${styles.goalsBody}`}>
               <div className={styles.prePlanMeta}>The XP plan crafts what it can of these goals and won&apos;t spend what they need.</div>
+              <span className={styles.keepScarceField}>
+                <label className={styles.inputCheckbox}>
+                  <input type="checkbox" checked={keepScarce} onChange={(event) => setKeepScarce(event.target.checked)} />
+                  Keep gold, geodes and titanium
+                </label>
+                <HelpTip label="Keep gold, geodes and titanium" more="/how-it-works#xp">
+                  Holds every gold meteorite, Tau Ceti geode and solar titanium you own, so XP crafts don&apos;t spend what
+                  your legendaries need. A goal above that needs some still gets it first.
+                </HelpTip>
+              </span>
               <GoalRowsEditor
                 rows={goalRows}
                 onRowsChange={updateGoalRows}
@@ -2850,6 +3049,7 @@ export default function XpGeCraftPage(): JSX.Element {
                     <GoalReservationLine
                       goal={goalRowReservations?.goals[rowIndex]}
                       blocked={blockedGoalIndexes.has(goalRows.slice(0, rowIndex).filter((other) => other.itemId).length)}
+                      budgetSet={appliedGeBudget != null}
                       {...goalOwnedCopies(row.itemId)}
                     />
                   ) : null
@@ -2879,12 +3079,25 @@ export default function XpGeCraftPage(): JSX.Element {
               )}
               {keepCostXp > 0 && (
                 <div className={styles.goalsCost}>
-                  Your goals cost {keepCostXp.toLocaleString()} XP (
+                  {goalCount === 0
+                    ? "Keeping gold, geodes and titanium costs"
+                    : keepScarce
+                      ? "Your goals and the kept gold, geodes and titanium cost"
+                      : "Your goals cost"}{" "}
+                  {keepCostXp.toLocaleString()} XP (
                   {keepCostShare < 0.01 ? "<1%" : `${Math.round(keepCostShare * 100)}%`}).
                 </div>
               )}
             </div>
           </details>
+
+          <CraftCounts
+            craftCounts={planSourceInventory ? planSourceCraftCounts : null}
+            craftingXp={planSourceInventory ? planSourceCraftingXp : null}
+            craftingSale={craftingSale}
+            goalRows={goalRows}
+            onAimFor={aimForCraftCount}
+          />
         </div>
 
         {error && (
@@ -2906,38 +3119,12 @@ export default function XpGeCraftPage(): JSX.Element {
           <>
             <div className={styles.summary}>
               <div className={styles.summaryGroup}>
-                <div
-                  className={styles.summaryGroupLabel}
-                  title="Global LP integer plan that maximizes total XP from your current inventory under full ingredient-consumption constraints. Total GE cost sums all craft rows in that LP plan, including intermediate rows."
-                >
-                  Max XP Plan
-                </div>
-                <div className={styles.summaryGroupCards}>
-                  <div className={styles.summaryCard}>
-                    <div className={styles.summaryLabel}>Total XP</div>
-                    <div className={styles.summaryValue}>{solution.totalXp.toLocaleString()}</div>
-                  </div>
-                  <div className={styles.summaryCard}>
-                    <div className={styles.summaryLabel}>Total GE Cost</div>
-                    <div className={styles.summaryValue}>{solution.totalCost.toLocaleString()}</div>
-                  </div>
-                </div>
-                <div className={styles.summaryMetaRow}>
-                  <span className={styles.summaryMeta}>Follow the second table below.</span>
-                  <RemainingInventoryDisclosure
-                    label="Remaining inventory"
-                    planLabel="Remaining inventory after Max XP Plan"
-                    inventory={maxXpExecutionPlan?.remainingInventory}
-                  />
-                </div>
-              </div>
-
-              <div className={styles.summaryGroup}>
-                <div
-                  className={styles.summaryGroupLabel}
-                  title="Sequential accumulator: walk the XP/GE-ranked standalone rows top-down and craft each row as much as still possible from remaining inventory, stopping at the first row below your minimum XP/GE threshold."
-                >
-                  Max GE Efficiency Plan
+                <div className={styles.summaryGroupLabel}>
+                  Max GE Efficiency Plan{" "}
+                  <HelpTip label="Max GE Efficiency Plan" more="/how-it-works#xp">
+                    The best XP per GE first: it goes down Standalone Craft Options in XP / GE order, crafting each as many
+                    times as what&apos;s left allows, and stops at your Min XP / GE.
+                  </HelpTip>
                 </div>
                 <div className={styles.efficiencyControl}>
                   <div className={styles.efficiencyControlHeader}>
@@ -2963,19 +3150,51 @@ export default function XpGeCraftPage(): JSX.Element {
                     <div className={styles.summaryValue}>{Math.round(geEfficiencyTotals?.totalXp || 0).toLocaleString()}</div>
                   </div>
                   <div className={styles.summaryCard}>
-                    <div className={styles.summaryLabel}>Accumulated GE Cost</div>
+                    <div className={styles.summaryLabel}>
+                      Accumulated GE Cost{appliedGeBudget != null && ` · budget ${formatCompactGe(appliedGeBudget)}`}
+                    </div>
                     <div className={styles.summaryValue}>{Math.round(geEfficiencyTotals?.totalCost || 0).toLocaleString()}</div>
                   </div>
                 </div>
                 <div className={styles.summaryMetaRow}>
                   <span className={styles.summaryMeta}>
-                    {geEfficiencyHasGoalCrafts ? "Craft your goals first, then follow" : "Follow"} the first table below, sorted by
-                    XP / GE.
+                    {geEfficiencyHasGoalCrafts ? "Craft your goals first, then follow" : "Follow"} Standalone Craft Options below,
+                    top down, sorted by XP / GE.
                   </span>
                   <RemainingInventoryDisclosure
                     label="Remaining inventory"
                     planLabel="Remaining inventory after Max GE Efficiency Plan"
                     inventory={geEfficiencyTotals?.remainingInventory}
+                  />
+                </div>
+              </div>
+
+              <div className={styles.summaryGroup}>
+                <div className={styles.summaryGroupLabel}>
+                  Max XP Plan{" "}
+                  <HelpTip label="Max XP Plan" more="/how-it-works#xp">
+                    The most crafting XP your inventory can make, whatever the GE: every craft your items allow, with
+                    ingredients crafted on the way. Its GE is the total of those crafts at your discounts.
+                  </HelpTip>
+                </div>
+                <div className={styles.summaryGroupCards}>
+                  <div className={styles.summaryCard}>
+                    <div className={styles.summaryLabel}>Total XP</div>
+                    <div className={styles.summaryValue}>{solution.totalXp.toLocaleString()}</div>
+                  </div>
+                  <div className={styles.summaryCard}>
+                    <div className={styles.summaryLabel}>
+                      Total GE Cost{appliedGeBudget != null && ` · budget ${formatCompactGe(appliedGeBudget)}`}
+                    </div>
+                    <div className={styles.summaryValue}>{solution.totalCost.toLocaleString()}</div>
+                  </div>
+                </div>
+                <div className={styles.summaryMetaRow}>
+                  <span className={styles.summaryMeta}>Follow the Max-XP Craft Order below.</span>
+                  <RemainingInventoryDisclosure
+                    label="Remaining inventory"
+                    planLabel="Remaining inventory after Max XP Plan"
+                    inventory={maxXpExecutionPlan?.remainingInventory}
                   />
                 </div>
               </div>
@@ -3039,6 +3258,7 @@ export default function XpGeCraftPage(): JSX.Element {
                   <CraftingXpSummaryBox
                     currentXp={planSourceCraftingXp}
                     planXp={Math.round(geEfficiencyTotals?.totalXp || 0)}
+                    planLabel="After GE Efficiency"
                     zoomMode={craftingXpZoomMode}
                     onZoomModeChange={setCraftingXpZoomMode}
                   />
@@ -3167,6 +3387,7 @@ export default function XpGeCraftPage(): JSX.Element {
                     <CraftingXpSummaryBox
                       currentXp={planSourceCraftingXp}
                       planXp={solution.totalXp}
+                      planLabel="After Max XP"
                       zoomMode={craftingXpZoomMode}
                       onZoomModeChange={setCraftingXpZoomMode}
                     />

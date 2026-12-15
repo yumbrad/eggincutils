@@ -97,14 +97,8 @@ function parseGameEvents(raw: unknown): GameEventRecord[] {
   });
 }
 
-/**
- * The live dubcap for this player, or null when none is running. A calendar
- * that can't be read counts as no event, so plans fall back to a fresh one.
- */
-export async function fetchLiveDubcapEvent(
-  isUltra: boolean,
-  nowSeconds = Date.now() / 1000
-): Promise<LiveDubcapEvent | null> {
+/** The game's event calendar (cached for a few minutes), or null when it can't be read. */
+export async function fetchGameEvents(): Promise<GameEventRecord[] | null> {
   try {
     if (!cachedEvents || Date.now() - cachedEvents.fetchedAtMs > GAME_EVENTS_CACHE_MS) {
       const response = await fetch(GAME_EVENTS_URL, { signal: AbortSignal.timeout(GAME_EVENTS_TIMEOUT_MS) });
@@ -113,11 +107,23 @@ export async function fetchLiveDubcapEvent(
       }
       cachedEvents = { fetchedAtMs: Date.now(), events: parseGameEvents(await response.json()) };
     }
-    return activeDubcapEvent(cachedEvents.events, nowSeconds, isUltra);
+    return cachedEvents.events;
   } catch (error) {
     console.warn(`Could not read the game event calendar: ${error instanceof Error ? error.message : String(error)}`);
     return null;
   }
+}
+
+/**
+ * The live dubcap for this player, or null when none is running. A calendar
+ * that can't be read counts as no event, so plans fall back to a fresh one.
+ */
+export async function fetchLiveDubcapEvent(
+  isUltra: boolean,
+  nowSeconds = Date.now() / 1000
+): Promise<LiveDubcapEvent | null> {
+  const events = await fetchGameEvents();
+  return events ? activeDubcapEvent(events, nowSeconds, isUltra) : null;
 }
 
 export function resetGameEventsCacheForTests(): void {

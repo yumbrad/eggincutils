@@ -9,20 +9,23 @@ const cards = [
   {
     href: "/mission-craft-planner",
     title: MISSION_CRAFT_COPY.title,
+    question: "I want a specific artifact, stone or ship level.",
     description: MISSION_CRAFT_COPY.subtitle,
-    longDescription: MISSION_CRAFT_COPY.longDescription,
+    howHref: MISSION_CRAFT_COPY.howHref,
   },
   {
     href: "/xp-ge-craft",
     title: XP_GE_CRAFT_COPY.title,
+    question: "I want crafting XP for my Golden Eggs.",
     description: XP_GE_CRAFT_COPY.subtitle,
-    longDescription: XP_GE_CRAFT_COPY.longDescription,
+    howHref: XP_GE_CRAFT_COPY.howHref,
   },
   {
     href: "/ship-timer",
     title: SHIP_TIMER_COPY.title,
+    question: "When will my ships be back?",
     description: SHIP_TIMER_COPY.subtitle,
-    longDescription: SHIP_TIMER_COPY.longDescription,
+    howHref: SHIP_TIMER_COPY.howHref,
   },
 ];
 
@@ -37,6 +40,10 @@ export default function HomePage() {
             <p className="brand-kicker">techyum's Chicken-to-consumer Layer Optimization Layer (C2C-LOL)™</p>
 
             <h1 className="brand-title">Hens in Space</h1>
+            <p className="muted home-intro">
+              Planners for Egg, Inc. artifacts, crafting and ships, built from your own game.{" "}
+              <Link href="/how-it-works">New here? Start with how they work.</Link>
+            </p>
           </div>
       </div>
 
@@ -48,15 +55,13 @@ export default function HomePage() {
                 {card.title}
               </Link>
             </h2>
+            <p className="tool-card-question">{card.question}</p>
             <p style={{ margin: 0 }} className="muted">
               {card.description}
             </p>
-            {"longDescription" in card && card.longDescription && (
-              <details className="info-disclosure">
-                <summary className="subtle-info-link">More info</summary>
-                <p className="muted">{card.longDescription}</p>
-              </details>
-            )}
+            <Link href={card.howHref} className="subtle-info-link">
+              How it works
+            </Link>
           </article>
         ))}
       </section>

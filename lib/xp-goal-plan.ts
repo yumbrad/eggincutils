@@ -92,8 +92,9 @@ export function goalPlanKey(reservations: CraftReservations | null): string {
 
 /**
  * Maximize XP with the goals' finishable parts required. If the requirements
- * can't all be met (only max-craft limits can cause that), goals are added one
- * at a time in row order and any that can't be met hold their items instead.
+ * can't all be met (max-craft limits or the GE budget can cause that), goals
+ * are added one at a time in row order and any that can't be met hold their
+ * items instead.
  */
 export function optimizeCraftsForGoals(
   highs: Highs,
@@ -101,12 +102,15 @@ export function optimizeCraftsForGoals(
   craftCounts: Record<string, number>,
   saleEnabled: boolean,
   craftLimits: CraftLimits,
-  goals: CraftReservationGoal[]
+  goals: CraftReservationGoal[],
+  /** Most GE the whole plan may spend, goal crafts included. */
+  geBudget?: number
 ): GoalPlanSolve {
+  const budget = geBudget != null && Number.isFinite(geBudget) ? { geBudget } : {};
   const reservations = goals.length > 0 ? reserveInventoryForGoals(inventory, craftCounts, goals) : null;
   if (!reservations || reservations.totalReserved === 0) {
     return {
-      solution: optimizeCrafts(highs, inventory, craftCounts, saleEnabled, craftLimits),
+      solution: optimizeCrafts(highs, inventory, craftCounts, saleEnabled, craftLimits, budget),
       reservations: null,
       blocked: [],
       constraints: null,
@@ -120,7 +124,10 @@ export function optimizeCraftsForGoals(
     const constraints = goalPlanConstraints(inventory, reservations, new Set([...blocked, ...later]), undecided);
     return {
       constraints,
-      solution: optimizeCrafts(highs, constraints.inventory, craftCounts, saleEnabled, craftLimits, constraints.requirements),
+      solution: optimizeCrafts(highs, constraints.inventory, craftCounts, saleEnabled, craftLimits, {
+        ...constraints.requirements,
+        ...budget,
+      }),
     };
   };
 
