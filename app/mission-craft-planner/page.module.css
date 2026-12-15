@@ -3837,6 +3837,12 @@
   color: var(--warn-ink);
 }
 
+/* A set start's dubcap: its longer hint drops below the time on narrow screens. */
+.finishByRow.startDubcapRow {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+
 /* Avoid sends while I sleep: bedtime and wake-up. */
 .finishByRow .sleepTime {
   flex: 0 1 132px;

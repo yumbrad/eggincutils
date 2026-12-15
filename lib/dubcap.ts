@@ -1,3 +1,4 @@
+import type { LiveDubcapEvent } from "./dubcap-events";
 import type { HighsSolveResult } from "./highs";
 
 export const DUBCAP_WINDOW_SECONDS = 48 * 3600;
@@ -118,6 +119,42 @@ export function liveDubcapWindow(
     multiplier: event.multiplier,
     live: true,
     laneStartSeconds: [0, 1, 2].map((lane) => Math.max(0, laneStartSeconds[lane] || 0)),
+  };
+}
+
+/**
+ * Whether a dubcap the player expects at `dubcapStartMs` is over, last
+ * launch time and all, by `planStartMs`.
+ */
+export function dubcapOverBy(dubcapStartMs: number, planStartMs: number): boolean {
+  return dubcapStartMs + (DUBCAP_WINDOW_SECONDS - DUBCAP_LAUNCH_MARGIN_SECONDS) * 1000 <= planStartMs;
+}
+
+/**
+ * A plan with a set start, and a dubcap the player expects at
+ * `dubcapStartMs`: when the start falls inside that event (and no event
+ * read from the calendar is running then), the plan starts with the event
+ * running and gets only what is left of its 48 hours. A dubcap that starts
+ * after the plan does is not one of these.
+ */
+export function withExpectedDubcap<T extends { liveDubcap?: LiveDubcapEvent }>(
+  profile: T,
+  planStartMs: number,
+  dubcapStartMs: number
+): T {
+  if (liveDubcapWindow(profile.liveDubcap) || dubcapStartMs > planStartMs || dubcapOverBy(dubcapStartMs, planStartMs)) {
+    return profile;
+  }
+  return {
+    ...profile,
+    liveDubcap: {
+      id: "expected",
+      message: "",
+      multiplier: FRESH_DUBCAP_WINDOW.multiplier,
+      secondsRemaining: DUBCAP_WINDOW_SECONDS - (planStartMs - dubcapStartMs) / 1000,
+      durationSeconds: DUBCAP_WINDOW_SECONDS,
+      ultra: false,
+    },
   };
 }
 

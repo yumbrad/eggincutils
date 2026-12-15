@@ -19,6 +19,7 @@ import {
 } from "../lib/planner";
 import { buildVirtueTankPlannerOptions } from "../lib/virtue-tank-plan";
 import { profileAfter } from "../lib/in-flight";
+import { withExpectedDubcap } from "../lib/dubcap";
 
 const durationTypeSchema = z.enum(["TUTORIAL", "SHORT", "LONG", "EPIC"]);
 
@@ -870,9 +871,19 @@ async function run(options: CliOptions): Promise<RunDiagnostics> {
   const progressEvents: PlannerProgressEvent[] = [];
 
   const virtue = loaded.snapshot.sourceFilters.inventorySource === "virtue";
+  // As the page builds it: ships in the air (and a live dubcap) at the plan's start, and with a set
+  // start inside the dubcap set for it, what's left of that event.
+  const request = loaded.snapshot.request;
+  const delayedProfile = profileAfter(loaded.snapshot.profile, request.startDelaySeconds ?? 0);
+  const planStartMs =
+    request.startAtMs != null && (request.startDelaySeconds ?? 0) > 0 ? request.startAtMs : Date.parse(loaded.snapshot.capturedAt);
+  const solveProfile =
+    request.includeDubcap && request.startAtMs != null && request.dubcapStartMs != null
+      ? withExpectedDubcap(delayedProfile, planStartMs, request.dubcapStartMs)
+      : delayedProfile;
   const planStartedAt = Date.now();
   const plan = await planForTarget(
-    profileAfter(loaded.snapshot.profile, loaded.snapshot.request.startDelaySeconds ?? 0),
+    solveProfile,
     loaded.snapshot.request.targetItemId,
     loaded.snapshot.request.quantity,
     loaded.snapshot.request.priorityTime,
@@ -915,7 +926,7 @@ async function run(options: CliOptions): Promise<RunDiagnostics> {
               startMs: Date.parse(loaded.snapshot.capturedAt) + (loaded.snapshot.request.startDelaySeconds ?? 0) * 1000,
               sleep: loaded.snapshot.request.sleepWindow,
               awakeForSeconds: 30 * 60,
-              ...(loaded.snapshot.request.dubcapStartMs != null && !loaded.snapshot.profile.liveDubcap
+              ...(loaded.snapshot.request.dubcapStartMs != null && !solveProfile.liveDubcap
                 ? { eventStartMs: loaded.snapshot.request.dubcapStartMs }
                 : {}),
             },

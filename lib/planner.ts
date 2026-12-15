@@ -10944,7 +10944,7 @@ async function planForNewLaunches(
     if (dubcap) {
       notes.push(
         dubcap.live
-          ? `Dubcap: ${dubcap.launches.toLocaleString()} launches with exactly ${dubcap.multiplier}× expected drops in the event running now, which ends in ${formatDubcapHours(dubcap.windowSeconds)}. Last launches leave at least ${DUBCAP_LAUNCH_MARGIN_SECONDS / 60} min before it ends. Fuel and ship launch points are unchanged.`
+          ? `Dubcap: ${dubcap.launches.toLocaleString()} launches with exactly ${dubcap.multiplier}× expected drops in the event running when the plan starts, which ends ${formatDubcapHours(dubcap.windowSeconds)} into the plan. Last launches leave at least ${DUBCAP_LAUNCH_MARGIN_SECONDS / 60} min before it ends. Fuel and ship launch points are unchanged.`
           : `Dubcap: ${dubcap.launches.toLocaleString()} launches with exactly ${dubcap.multiplier}× expected drops in one ${Math.round(dubcap.windowSeconds / 3600)}-hour event. Last launches leave at least ${DUBCAP_LAUNCH_MARGIN_SECONDS / 60} min before the cutoff. Fuel and ship launch points are unchanged.`
       );
       notes.push(

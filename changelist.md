@@ -53,6 +53,13 @@ ingredients.
 
 **Artifact Attainment / Mission Craft Planner**
 
+- Start **Set time** with **Include one dubcap** now asks when the dubcap starts (it fills in the likely Sunday 9 AM
+Pacific). A set time inside the dubcap gets only what's left of it: start 30 minutes in, and the last event launch
+leaves 5 minutes before it really ends, not 30 minutes after. A set time before it waits for it, as **Dubcap start**
+does.
+  - The plan used to start the dubcap at your set time, so its event launches ran past the real end and were counted
+at double drops.
+
 - Plans consider more targets from families none of your goals use. T1 geodes now come from Cornish-Hen Corvette
 shorts targeting Solar titanium, not untargeted BCR shorts.
   - Only the one with the most recorded drops used to be a candidate, on the theory that targeting another family

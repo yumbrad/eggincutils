@@ -52,7 +52,14 @@ import useHighsWorker from "../../lib/use-highs-worker";
 import { planForTarget, computeMonolithicPaths, type PlanBudget, type PlannerProgressEvent, type PlannerResult } from "../../lib/planner";
 import { createDemoProfile, isBlankEid } from "../../lib/demo-profile";
 import type { LootJson } from "../../lib/loot-data";
-import type { DubcapPlan, DubcapScheduleBlock } from "../../lib/dubcap";
+import {
+  DUBCAP_LAUNCH_MARGIN_SECONDS,
+  DUBCAP_WINDOW_SECONDS,
+  dubcapOverBy,
+  withExpectedDubcap,
+  type DubcapPlan,
+  type DubcapScheduleBlock,
+} from "../../lib/dubcap";
 import { profileAfter } from "../../lib/in-flight";
 import {
   bestStartTime,
@@ -521,12 +528,14 @@ function storePlanFile(raw: string, deviceEid: string): string | null {
   // Sleep hours and a dubcap's start only belong to the request with a finish time or a dubcap
   // planned around sleep (otherwise they're the timeline's).
   const dubcapAroundSleep = Boolean(request.includeDubcap && file.output.plan.dubcap?.sleep);
+  // A set start keeps its dubcap's start: it says how much of the event the plan gets.
+  const setStartDubcap = Boolean(request.includeDubcap && request.startAtMs != null && request.dubcapStartMs != null);
   if (requestInputs.finishByMs == null && !dubcapAroundSleep) {
     delete requestInputs.sleepWindow;
-    delete requestInputs.dubcapStartMs;
+    if (!setStartDubcap) delete requestInputs.dubcapStartMs;
   }
   // A running dubcap starts when the plan does.
-  if (file.output.plan.dubcap?.live) {
+  if (file.output.plan.dubcap?.live && !setStartDubcap) {
     delete requestInputs.dubcapStartMs;
   }
   const lastSolveRequest: LastSolveInputs = {
@@ -2186,18 +2195,30 @@ function eventClock(seconds: number): string {
 
 /**
  * The event's launches per slot, timed from the event's start (a fresh event)
- * or from when the profile was read (a live one). `tankLabels` names the fuel
- * tanks in Path of Virtue.
+ * or from the plan's start (a live one: when the profile was read, or
+ * `laterStartMs`). `tankLabels` names the fuel tanks in Path of Virtue.
  */
-function DubcapTimeline({ event, tankLabels, clockPlan }: { event: DubcapPlan; tankLabels?: string[]; clockPlan?: PlanClock | null }) {
+function DubcapTimeline({
+  event,
+  tankLabels,
+  clockPlan,
+  laterStartMs,
+}: {
+  event: DubcapPlan;
+  tankLabels?: string[];
+  clockPlan?: PlanClock | null;
+  laterStartMs?: number | null;
+}) {
   const drops = event.multiplier === 2 ? "double" : `${event.multiplier}×`;
+  // An event running at a later start isn't live yet.
+  const heading = !event.live ? "Dubcap launch window" : laterStartMs != null ? "Dubcap launches" : "Live dubcap launches";
   if (clockPlan?.schedule.event) {
     const startMs = clockPlan.schedule.startMs;
     const lanes = clockPlan.schedule.lanes.map((lane) => lane.filter((block) => block.event));
     const launches = lanes.flat().reduce((sum, block) => sum + block.launches, 0);
     return (
       <section className={styles.timelinePanel}>
-        <h3 style={{ marginTop: 0 }}>{event.live ? "Live dubcap launches" : "Dubcap launch window"}</h3>
+        <h3 style={{ marginTop: 0 }}>{heading}</h3>
         <p className="muted">
           {pluralize(launches, "launch", "launches")} with {drops} drops. The event runs{" "}
           {clockAt(startMs, clockPlan.schedule.event.startSeconds)} to {clockAt(startMs, clockPlan.schedule.event.endSeconds)}; the last
@@ -2251,11 +2272,16 @@ function DubcapTimeline({ event, tankLabels, clockPlan }: { event: DubcapPlan; t
   const clock = (seconds: number) => `${event.live ? "+" : ""}${eventClock(seconds)}`;
   return (
     <section className={styles.timelinePanel}>
-      <h3 style={{ marginTop: 0 }}>{event.live ? "Live dubcap launches" : "Dubcap launch window"}</h3>
+      <h3 style={{ marginTop: 0 }}>{heading}</h3>
       {event.live ? (
         <p className="muted">
-          {pluralize(event.launches, "launch", "launches")} with {drops} drops in the event running now. Times are from
-          when your profile was read; the event ends at {clock(event.windowSeconds)}, so the last launch leaves by{" "}
+          {pluralize(event.launches, "launch", "launches")} with {drops} drops in the event running{" "}
+          {laterStartMs != null ? (
+            <>when the plan starts ({formatShortDateTime(laterStartMs)}). Times are from then</>
+          ) : (
+            <>now. Times are from when your profile was read</>
+          )}
+          ; the event ends at {clock(event.windowSeconds)}, so the last launch leaves by{" "}
           {clock(event.windowSeconds - event.launchMarginSeconds)}. Each slot joins once its ship in the air returns.
         </p>
       ) : (
@@ -5035,6 +5061,28 @@ function nextLikelyDubcapStartMs(fromMs: number): number {
   return Math.ceil((fromMs + 24 * 3_600_000) / 3_600_000) * 3_600_000;
 }
 
+/** The likely dubcap for a plan starting at `planStartMs`: the one running then, else the next. */
+function likelyDubcapStartForMs(planStartMs: number): number {
+  return nextLikelyDubcapStartMs(planStartMs - (DUBCAP_WINDOW_SECONDS - DUBCAP_LAUNCH_MARGIN_SECONDS) * 1000);
+}
+
+/** Beside a set start's dubcap time: where the plan's start falls in that dubcap. */
+function setStartDubcapHint(dubcapStartMs: number | null, planStartMs: number): string {
+  if (dubcapStartMs == null) {
+    return "Dubcap start: pick a time";
+  }
+  if (dubcapOverBy(dubcapStartMs, planStartMs)) {
+    return "Dubcap start: over before the plan starts";
+  }
+  const hours = Math.abs(planStartMs - dubcapStartMs) / 3_600_000;
+  if (hours < 1 / 60) {
+    return "Dubcap start: with the plan";
+  }
+  return dubcapStartMs < planStartMs
+    ? `Dubcap start: the plan starts ${formatDurationFromHours(hours)} in`
+    : `Dubcap start: ${formatDurationFromHours(hours)} after the plan`;
+}
+
 function readSleepPreferences(): SleepPreferences {
   try {
     const parsed = JSON.parse(readFirstStoredString([LOCAL_PREF_KEYS.plannerSleep]) || "null") as Partial<SleepPreferences> | null;
@@ -5760,6 +5808,24 @@ export default function MissionCraftPlannerPage() {
     profileSnapshot?.eid === trimmedEid && profileSnapshot.liveDubcap && (profileSnapshot.liveDubcapEndsAtMs ?? 0) > Date.now()
       ? { ...profileSnapshot.liveDubcap, endsAtMs: profileSnapshot.liveDubcapEndsAtMs! }
       : null;
+  // A set start with a dubcap: the one running now still runs then, or the plan asks when the
+  // dubcap starts (a start inside it gets what's left of it; one before it waits for it).
+  const liveDubcapAtSetStart =
+    knownLiveDubcap != null &&
+    knownLiveDubcap.endsAtMs - DUBCAP_LAUNCH_MARGIN_SECONDS * 1000 > Math.max(Date.now(), startAtMs ?? 0);
+  const setStartAsksDubcap =
+    effectiveStartMode === "custom" && includeDubcap && startAtMs != null && !liveDubcapAtSetStart;
+  // A new set start keeps the dubcap set for it, unless that one is over by then or a likely one comes sooner.
+  const setPlanStartAt = (ms: number | null) => {
+    setStartAtMs(ms);
+    if (ms == null) {
+      return;
+    }
+    const likelyMs = likelyDubcapStartForMs(ms);
+    if (dubcapStartMs == null || dubcapOverBy(dubcapStartMs, ms) || dubcapStartMs > likelyMs) {
+      setDubcapStartMs(likelyMs);
+    }
+  };
   const isDemoMode = trimmedEid.length === 0;
   const demoProfileSummary = useMemo(
     () => (isDemoMode ? summarizeProfile(createDemoProfile(inventorySource)) : null),
@@ -6005,10 +6071,14 @@ export default function MissionCraftPlannerPage() {
         : null,
     [profileSnapshot, response]
   );
-  // A dubcap still to come, pinned to the start time set for it.
+  // A dubcap still to come, pinned to the start time set for it (with a set start, the one the plan was built for).
   const dubcapAnchorMs =
-    response?.plan.dubcap && !response.plan.dubcap.live && effectiveStartMode === "dubcap" && dubcapStartMs != null
-      ? dubcapStartMs
+    response?.plan.dubcap && !response.plan.dubcap.live
+      ? effectiveStartMode === "dubcap"
+        ? dubcapStartMs
+        : lastSolveRequest?.startAtMs != null
+          ? (lastSolveRequest.dubcapStartMs ?? null)
+          : null
       : null;
   const sleepBed = sleepWindow?.bedMinutes ?? null;
   const sleepWake = sleepWindow?.wakeMinutes ?? null;
@@ -6777,8 +6847,10 @@ export default function MissionCraftPlannerPage() {
   useEffect(() => {
     if (prefsLoaded && effectiveStartMode === "dubcap" && !knownLiveDubcap && dubcapStartMs == null) {
       setDubcapStartMs(nextLikelyDubcapStartMs(Date.now()));
+    } else if (prefsLoaded && setStartAsksDubcap && dubcapStartMs == null) {
+      setDubcapStartMs(likelyDubcapStartForMs(startAtMs!));
     }
-  }, [prefsLoaded, effectiveStartMode, knownLiveDubcap, dubcapStartMs]);
+  }, [prefsLoaded, effectiveStartMode, knownLiveDubcap, dubcapStartMs, setStartAsksDubcap, startAtMs]);
 
   useEffect(() => {
     if (!prefsLoaded) {
@@ -6949,6 +7021,7 @@ export default function MissionCraftPlannerPage() {
     ...(currentLockedLaunches.length > 0 && onlyLockedLaunches ? { onlyLockedLaunches: true } : {}),
     ...(activeFinishByMs != null ? { finishByMs: activeFinishByMs } : {}),
     ...(effectiveStartMode === "custom" && startAtMs != null ? { startAtMs } : {}),
+    ...(setStartAsksDubcap && dubcapStartMs != null ? { dubcapStartMs } : {}),
     // A dubcap's start changes the solve through a finish time (which counts from it), and
     // through sleep hours (which nights the event's launches go around).
     ...(effectiveStartMode === "dubcap" &&
@@ -6980,6 +7053,15 @@ export default function MissionCraftPlannerPage() {
     }
     if (activeFinishByMs != null && activeFinishByMs <= Date.now()) {
       setError("The finish time has passed. Pick a later one, or clear it.");
+      return;
+    }
+    if (
+      currentSolveRequest.includeDubcap &&
+      currentSolveRequest.startAtMs != null &&
+      currentSolveRequest.dubcapStartMs != null &&
+      dubcapOverBy(currentSolveRequest.dubcapStartMs, Math.max(Date.now(), currentSolveRequest.startAtMs))
+    ) {
+      setError("The dubcap is over before the plan starts. Set when the dubcap starts, or start the plan earlier.");
       return;
     }
     const plannedStartMs = currentSolveRequest.startAtMs ?? currentSolveRequest.dubcapStartMs;
@@ -7083,17 +7165,22 @@ export default function MissionCraftPlannerPage() {
         const solveNowMs = Date.now();
         const startDelaySeconds =
           snapshotRequest.startAtMs != null ? Math.max(0, (snapshotRequest.startAtMs - solveNowMs) / 1000) : 0;
-        const solveProfile = startDelaySeconds > 0 ? profileAfter(profile, startDelaySeconds) : profile;
+        const delayedProfile = startDelaySeconds > 0 ? profileAfter(profile, startDelaySeconds) : profile;
+        // A set start inside the dubcap set for it: the plan gets what's left of the event.
+        const solveProfile =
+          snapshotRequest.includeDubcap && snapshotRequest.startAtMs != null && snapshotRequest.dubcapStartMs != null
+            ? withExpectedDubcap(delayedProfile, solveNowMs + startDelaySeconds * 1000, snapshotRequest.dubcapStartMs)
+            : delayedProfile;
         // The finish time counts from the start: a set time, or a dubcap still to come (a live one starts now).
         const finishFromMs =
           snapshotRequest.startAtMs != null
             ? Math.max(solveNowMs, snapshotRequest.startAtMs)
-            : snapshotRequest.dubcapStartMs != null && !profile.liveDubcap
+            : snapshotRequest.dubcapStartMs != null && !solveProfile.liveDubcap
               ? Math.max(solveNowMs, snapshotRequest.dubcapStartMs)
               : solveNowMs;
         // With sleep hours or a dubcap pinned to its start, the finish time holds to the plan as it
         // will be flown: the same clock schedule the timeline draws.
-        const clockAnchorMs = snapshotRequest.dubcapStartMs != null && !profile.liveDubcap ? snapshotRequest.dubcapStartMs : null;
+        const clockAnchorMs = snapshotRequest.dubcapStartMs != null && !solveProfile.liveDubcap ? snapshotRequest.dubcapStartMs : null;
         const clockSleep = snapshotRequest.sleepWindow ?? null;
         const finishByMs = snapshotRequest.finishByMs;
         const flownFinishOf =
@@ -7610,7 +7697,7 @@ export default function MissionCraftPlannerPage() {
       bestStart={bestStart && bestStart.input === planClock.input ? bestStart : null}
       onUseStart={(ms) => {
         setStartMode("custom");
-        setStartAtMs(Math.ceil(ms / 60_000) * 60_000);
+        setPlanStartAt(Math.ceil(ms / 60_000) * 60_000);
       }}
     />
   ) : null;
@@ -8410,7 +8497,8 @@ export default function MissionCraftPlannerPage() {
                       <HelpTip label="Start">
                         When you send the plan&apos;s first launches. Ships already in the air land when they land. Dubcap
                         start puts a dubcap that hasn&apos;t begun at its start time, with prep before it; while one is
-                        running, the plan starts now. A set time plans as if you built it then.
+                        running, the plan starts now. A set time plans as if you built it then; with a dubcap, it also
+                        asks when the dubcap starts, and a set time inside the dubcap gets only what&apos;s left of it.
                       </HelpTip>
                     </span>
                     <fieldset className={styles.virtueOptSegment}>
@@ -8450,9 +8538,11 @@ export default function MissionCraftPlannerPage() {
                           checked={effectiveStartMode === "custom"}
                           onChange={() => {
                             setStartMode("custom");
-                            if (startAtMs == null || startAtMs <= Date.now()) {
-                              setStartAtMs(Math.ceil((Date.now() + 60_000) / 3_600_000) * 3_600_000);
-                            }
+                            setPlanStartAt(
+                              startAtMs == null || startAtMs <= Date.now()
+                                ? Math.ceil((Date.now() + 60_000) / 3_600_000) * 3_600_000
+                                : startAtMs
+                            );
                           }}
                         />
                         Set time
@@ -8469,7 +8559,7 @@ export default function MissionCraftPlannerPage() {
                         min={toDateTimeLocalValue(Date.now())}
                         onChange={(event) => {
                           const ms = event.target.value ? new Date(event.target.value).getTime() : NaN;
-                          setStartAtMs(Number.isFinite(ms) ? ms : null);
+                          setPlanStartAt(Number.isFinite(ms) ? ms : null);
                         }}
                       />
                       <span className={styles.finishByHint} data-past={startAtMs != null && startAtMs <= Date.now() ? "1" : undefined}>
@@ -8478,6 +8568,29 @@ export default function MissionCraftPlannerPage() {
                           : startAtMs <= Date.now()
                             ? "Passed: plans start now"
                             : `in ${formatDurationFromHours((startAtMs - Date.now()) / 3_600_000)}`}
+                      </span>
+                    </div>
+                  )}
+                  {effectiveStartMode === "custom" && includeDubcap && liveDubcapAtSetStart && (
+                    <p className={styles.dubcapHint}>The dubcap running now lasts past this start: the plan gets what&apos;s left of it.</p>
+                  )}
+                  {setStartAsksDubcap && (
+                    <div className={`${styles.finishByRow} ${styles.startDubcapRow}`}>
+                      <input
+                        type="datetime-local"
+                        className={styles.textInput}
+                        aria-label="Dubcap start"
+                        value={dubcapStartMs != null ? toDateTimeLocalValue(dubcapStartMs) : ""}
+                        onChange={(event) => {
+                          const ms = event.target.value ? new Date(event.target.value).getTime() : NaN;
+                          setDubcapStartMs(Number.isFinite(ms) ? ms : null);
+                        }}
+                      />
+                      <span
+                        className={styles.finishByHint}
+                        data-past={dubcapStartMs != null && dubcapOverBy(dubcapStartMs, Math.max(Date.now(), startAtMs!)) ? "1" : undefined}
+                      >
+                        {setStartDubcapHint(dubcapStartMs, Math.max(Date.now(), startAtMs!))}
                       </span>
                     </div>
                   )}
@@ -9144,6 +9257,7 @@ export default function MissionCraftPlannerPage() {
                 event={response.plan.dubcap}
                 tankLabels={response.plan.virtueTanks?.pack.tanks.map((tank) => tank.label)}
                 clockPlan={planClock}
+                laterStartMs={planStartDelaySeconds > 0 ? planClockStartMs : null}
               />
             )}
             {response.plan.missions.length === 0 ? (

@@ -6,7 +6,7 @@ import type { PlayerProfile } from "./profile";
 import { buildMissionOptions, computeShipLevelsFromLaunchCounts, type MissionOption } from "./ship-data";
 import {
   DUBCAP_BED_MARGIN_SECONDS, DUBCAP_LAUNCH_MARGIN_SECONDS, DUBCAP_WINDOW_SECONDS, FRESH_DUBCAP_WINDOW,
-  dubcapLaneRoom, dubcapLaneSpans, liveDubcapLaneStarts, scheduleAfterDubcap,
+  dubcapLaneRoom, dubcapLaneSpans, dubcapOverBy, liveDubcapLaneStarts, scheduleAfterDubcap, withExpectedDubcap,
 } from "./dubcap";
 import { scheduleAroundSleep } from "./sleep-schedule";
 import { TRILLION as T } from "./virtue-fuel";
@@ -372,7 +372,7 @@ describe("a live dubcap event", () => {
     expect(launches(result, true)).toBe(3);
     expect(launches(result, false)).toBe(0);
     expect(result.expectedHours).toBeCloseTo(24 + 38.4);
-    expect(result.notes.some((note) => note.includes("the event running now, which ends in 30h 00m"))).toBe(true);
+    expect(result.notes.some((note) => note.includes("the event running when the plan starts, which ends 30h 00m into the plan"))).toBe(true);
     expectValidTimeline(result);
   }, 120_000);
 
@@ -480,6 +480,37 @@ describe("a live dubcap event", () => {
     // Only one extended wave fits in 30 hours: 3 event launches.
     expect(comparison.totalLaunches).toBe(3);
     expect(comparison.expectedHours).toBeCloseTo(38.4);
+  }, 120_000);
+});
+
+describe("a set start inside the dubcap set for it", () => {
+  const H = 3600;
+  // Sun 9 AM Pacific.
+  const dubcapStartMs = Date.UTC(2026, 11, 20, 17);
+  const lastLaunchMs = dubcapStartMs + (DUBCAP_WINDOW_SECONDS - DUBCAP_LAUNCH_MARGIN_SECONDS) * 1000;
+
+  it("starts the plan with what's left of the event", () => {
+    const profile = profileFor([extended]);
+    expect(withExpectedDubcap(profile, dubcapStartMs + 0.5 * H * 1000, dubcapStartMs).liveDubcap).toMatchObject({
+      multiplier: 2, secondsRemaining: 47.5 * H, durationSeconds: DUBCAP_WINDOW_SECONDS,
+    });
+    // Before the event it starts later (the plan waits for it); by its last launch time it's over.
+    expect(withExpectedDubcap(profile, dubcapStartMs - 1000, dubcapStartMs)).toBe(profile);
+    expect(withExpectedDubcap(profile, lastLaunchMs, dubcapStartMs)).toBe(profile);
+    expect([dubcapOverBy(dubcapStartMs, lastLaunchMs - 1000), dubcapOverBy(dubcapStartMs, lastLaunchMs)]).toEqual([false, true]);
+    // An event the calendar shows running then wins.
+    const live = { ...profile, liveDubcap: { id: "e", message: "", multiplier: 3, secondsRemaining: 10 * H, durationSeconds: 48 * H, ultra: false } };
+    expect(withExpectedDubcap(live, dubcapStartMs + 0.5 * H * 1000, dubcapStartMs)).toBe(live);
+  });
+
+  it("sends no event launch after the event's own last launch time", async () => {
+    // 10 h in, one extended Henerprise per slot fits the event, not the fresh event's two.
+    const profile = withExpectedDubcap(profileFor([extended]), dubcapStartMs + 10 * H * 1000, dubcapStartMs);
+    const result = await plan([extended], 12, {}, profile);
+    expect(result.dubcap).toMatchObject({ live: true, startSeconds: 0, windowSeconds: 38 * H });
+    expect(launches(result, true)).toBe(3);
+    expect(result.unmetItems).toEqual([]);
+    expectValidTimeline(result);
   }, 120_000);
 });
 
