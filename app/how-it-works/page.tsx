@@ -312,8 +312,10 @@ export default function HowItWorksPage() {
             </li>
             <li>Each plan&apos;s crafting level bar shows where it leaves you.</li>
             <li>
-              <b>Craft counts</b> lists your crafts of each artifact against 300 (cheapest) and 400 (best shiny odds).
-              Aim for adds the craft-count goal.
+              <b>Craft Information</b> shows progress toward 300 crafts (cheapest) and 400 (best shiny odds).
+              Leggies counts owned copies, including slotted ones. Filter to missing legendaries and use <b>50% L</b>
+              to save ingredients with Craft later. To 50% L estimates how many more manual crafts give you a 50%
+              chance of at least one legendary. Each calculation starts from your current craft count and XP.
             </li>
           </ul>
 
@@ -331,8 +333,9 @@ export default function HowItWorksPage() {
               <b>Craft by hand what you want shiny.</b> Auto-crafted ingredients can&apos;t be shiny.
             </li>
             <li>
-              <b>Scarce ingredients are kept.</b> Gold, geodes and titanium are what your legendaries need, so Keep
-              gold, geodes and titanium (under Keep for your goals) is on unless you turn it off.
+              <b>Keep gold, geodes and titanium</b> is off by default. Turn it on under Keep for your goals to
+              reserve those materials after your goals get first pick. To save ingredients for a specific artifact,
+              add it as a goal and select Craft later.
             </li>
             <li>On a crafting-sale Sunday, tick 30% off crafting sale.</li>
           </ul>

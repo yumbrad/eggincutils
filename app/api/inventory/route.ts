@@ -137,6 +137,7 @@ async function inventoryResponse(query: InventoryQuery, prePlanSends: unknown, r
         craftCounts: profile.craftCounts,
         craftingXp: profile.craftingXp,
         shinyIngredientCount,
+        legendaryCounts: profile.legendaryCounts ?? {},
         realProfile,
         shipLevels,
         inFlight: {

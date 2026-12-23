@@ -40,6 +40,8 @@ export type PlayerProfile = {
   inFlightMissions?: InFlightMission[];
   /** Rare/epic/legendary artifacts counted as ingredients under the requested rarity selection. */
   shinyIngredientCount?: number;
+  /** Owned copies, including slotted artifacts, independent of ingredient settings. */
+  legendaryCounts?: Inventory;
   /** Path of Virtue fuel tank and shift state; absent when the player has no virtue data. */
   virtueTank?: VirtueTankSnapshot;
   /** An active Ultra subscription, which unlocks Ultra-only events. */
@@ -332,6 +334,7 @@ export async function getPlayerProfile(
         inFlightMissions,
         recentLaunches,
         shinyIngredientCount,
+        legendaryCounts: countLegendaryArtifacts(inventoryItems),
         isUltra: data.backup?.subInfo?.status === "ACTIVE",
         virtueTank: parseVirtueTank(
           data.backup,
@@ -566,6 +569,18 @@ function isShinyArtifactRarity(rarity: unknown): boolean {
 
 function isStoneFragmentSpec(spec?: { name?: string }): boolean {
   return typeof spec?.name === "string" && spec.name.trim().toUpperCase().endsWith("_STONE_FRAGMENT");
+}
+
+export function countLegendaryArtifacts(items: BackupInventoryItem[]): Inventory {
+  const counts: Inventory = {};
+  for (const item of items) {
+    const spec = item.artifact?.spec;
+    if (spec?.rarity?.trim().toUpperCase() !== "LEGENDARY") continue;
+    const key = formatSpecName(spec);
+    const quantity = Math.round(item.quantity || 0);
+    if (key && quantity > 0) counts[key] = (counts[key] || 0) + quantity;
+  }
+  return counts;
 }
 
 export function parseInventory(

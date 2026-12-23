@@ -303,6 +303,7 @@ export const playerProfileSchema = z.object({
   inFlightMissions: z.array(inFlightMissionSchema).optional(),
   recentLaunches: z.array(launchRecordSchema).max(MAX_RECENT_LAUNCHES).optional(),
   shinyIngredientCount: nonNegativeIntSchema.optional(),
+  legendaryCounts: z.record(z.string(), nonNegativeIntSchema).optional(),
   virtueTank: virtueTankSnapshotSchema.optional(),
   isUltra: z.boolean().optional(),
   liveDubcap: z

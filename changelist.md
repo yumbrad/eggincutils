@@ -13,17 +13,19 @@ option, so they're set once.
 
 **Craft XP / XP-GE Planner**
 
-- **Keep gold, geodes and titanium** (under Keep for your goals, on by default): XP crafts no longer spend the ingredients
-legendaries need. A goal that needs some still gets them first, and the drawer shows what keeping them costs in XP.
+- **Keep gold, geodes and titanium** is now off by default. This setting resets once for existing users.
+Turn it back on under Keep for your goals to reserve those materials for your goals and see the XP cost.
 - **GE budget**: both plans get the most XP they can for at most that many GE (type 5M, 1.2B or a plain number). Max XP
 solves for it; Max GE Efficiency crafts its best rows until the next craft would go over.
-- **Craft counts** (under Keep for your goals): every craftable artifact's crafts so far, the next craft's price, crafts
+- **Craft Information** (formerly Craft counts): every craftable artifact's crafts so far, the next craft's price, crafts
 left to 300 (cheapest crafts) and 400 (best shiny odds), and one craft's shiny odds now and at 400. **Aim for** 300 or 400
 adds the craft-count goal in one click.
+- See how many legendary copies you own, including slotted ones, and filter to missing legendaries.
+**50% L** adds a Craft later goal that saves ingredients for a 50% chance of at least one legendary from manual crafts.
 - **Slotted** is one setting for both planners again, off by default in both: the game only crafts with loose stones.
 Before, each planner had its own default and could switch the other's.
-- The two plan summaries sit above their own tables (Max GE Efficiency over Standalone Craft Options, Max XP over the
-Max-XP Craft Order), and each crafting level box says which plan it follows.
+- Max XP is first again in the summary row, followed by Max GE Efficiency and its slider.
+Each crafting level box says which plan it follows.
 - Changing an ingredient option or the inventory source after a Calculate now says the plan needs recalculating.
 - **?** help on the ingredient options, the crafting sale and both plans, tappable on phones.
 

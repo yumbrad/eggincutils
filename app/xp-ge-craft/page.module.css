@@ -1385,6 +1385,14 @@
   white-space: nowrap;
 }
 
+.legendaryOwned {
+  color: var(--rarity-legendary);
+}
+
+.legendaryMissing {
+  color: var(--muted);
+}
+
 .craftCountDone {
   color: var(--ok);
   font-weight: 800;

@@ -15,6 +15,8 @@ import {
 import { itemIdTakesCraftCountGoal } from "../../lib/recipes";
 import {
   craftChanceOrBetter,
+  craftsForShinyChance,
+  MAX_SHINY_GOAL_CRAFTS,
   craftingLevelForXp,
   craftingRarityMult,
   SHINY_RARITY_LABELS,
@@ -26,7 +28,7 @@ import HelpTip from "../help-tip";
 import styles from "./page.module.css";
 
 /**
- * "Craft counts": each craftable artifact's all-time crafts against the two
+ * "Craft Information": each craftable artifact's all-time crafts against the two
  * counts players aim for, 300 (the GE discount stops growing) and 400 (shiny
  * luck stops growing), with one-click craft-count goals for "Keep for your goals".
  */
@@ -35,12 +37,15 @@ const ARTIFACT_OPTIONS = buildTargetOptions().filter((option) => itemIdTakesCraf
 const AIM_COUNTS = [CRAFT_DISCOUNT_MAX_COUNT, CRAFT_GOAL_DEFAULT_COUNT];
 const TOP_RARITY_LABELS: Record<ShinyRarity, string> = { rare: "R+", epic: "E+", legendary: "L" };
 
-type SortKey = "artifact" | "crafted" | "price" | "to300" | "to400";
+type SortKey = "artifact" | "crafted" | "owned" | "toLegendary" | "price" | "to300" | "to400";
 
 type CraftCountRow = {
   option: TargetOption;
   order: number;
   crafted: number;
+  owned: number | null;
+  toLegendary: number | null;
+  legendaryGoal?: string;
   price: number;
   discount: number;
   to300: number;
@@ -71,6 +76,10 @@ function compareRows(left: CraftCountRow, right: CraftCountRow, key: SortKey): n
   switch (key) {
     case "crafted":
       return right.crafted - left.crafted;
+    case "owned":
+      return (left.owned ?? Infinity) - (right.owned ?? Infinity);
+    case "toLegendary":
+      return compareRemaining(left.toLegendary, right.toLegendary);
     case "price":
       return right.price - left.price;
     case "to300":
@@ -87,6 +96,8 @@ export default function CraftCounts({
   craftingXp,
   craftingSale,
   goalRows,
+  legendaryCounts,
+  onAimForLegendary,
   onAimFor,
 }: {
   /** All-time crafts by item key; null until a calculate loads them. */
@@ -94,9 +105,12 @@ export default function CraftCounts({
   craftingXp: number | null;
   craftingSale: boolean;
   goalRows: PlannerTargetRow[];
+  legendaryCounts: Record<string, number>;
+  onAimForLegendary: (itemId: string) => void;
   /** Add a craft-count goal for the item, or move its existing one to this count. */
   onAimFor: (itemId: string, count: number) => void;
 }): JSX.Element {
+  const [missingOnly, setMissingOnly] = useState(false);
   const [open, setOpen] = useState<boolean>(false);
   const [sortKey, setSortKey] = useState<SortKey>("to400");
   const [reversed, setReversed] = useState<boolean>(false);
@@ -116,11 +130,24 @@ export default function CraftCounts({
         now: craftChanceOrBetter(option.itemKey, rarity, rarityMult, crafted),
         at400: craftChanceOrBetter(option.itemKey, rarity, rarityMult, CRAFT_GOAL_DEFAULT_COUNT),
       }));
+      const canBeLegendary = odds.some((entry) => entry.rarity === "legendary");
+      const needed = canBeLegendary && craftingXp != null
+        ? craftsForShinyChance({
+            itemKey: option.itemKey,
+            rarity: "legendary",
+            targetChance: 0.5,
+            craftedBefore: crafted,
+            craftingXp,
+          })
+        : null;
       const to400 = Math.max(0, CRAFT_GOAL_DEFAULT_COUNT - crafted);
       return {
         option,
         order,
         crafted,
+        owned: canBeLegendary ? legendaryCounts[option.itemKey] ?? 0 : null,
+        toLegendary: needed ? (needed.reached ? needed.crafts : Infinity) : null,
+        legendaryGoal: goalRows.find((row) => row.itemId === option.itemId && row.shinyRarity === "legendary")?.quantityInput,
         price: discountedCost,
         discount: discountPercent,
         to300: Math.max(0, CRAFT_DISCOUNT_MAX_COUNT - crafted),
@@ -129,20 +156,22 @@ export default function CraftCounts({
         goal: goalRow ? normalizedTargetQuantity(goalRow.quantityInput) : null,
       };
     });
-  }, [craftCounts, craftingSale, goalRows, level]);
+  }, [craftCounts, craftingSale, craftingXp, goalRows, legendaryCounts, level]);
 
   const sortedRows = useMemo(() => {
     if (!rows) {
       return null;
     }
-    const sorted = [...rows].sort((left, right) => compareRows(left, right, sortKey) || left.order - right.order);
+    const sorted = rows.filter((row) => !missingOnly || row.owned === 0).sort((left, right) => compareRows(left, right, sortKey) || left.order - right.order);
     return reversed ? sorted.reverse() : sorted;
-  }, [rows, sortKey, reversed]);
+  }, [rows, sortKey, reversed, missingOnly]);
 
   const goalRowCount = goalRows.filter((row) => row.itemId).length;
   const at400 = rows?.filter((row) => row.to400 === 0).length ?? 0;
   const at300 = rows?.filter((row) => row.to300 === 0).length ?? 0;
-  const summary = rows ? `${at400} at 400 · ${at300} at 300+` : "Calculate to load";
+  const legendaryRows = rows?.filter((row) => row.owned != null) ?? [];
+  const collected = legendaryRows.filter((row) => row.owned).length;
+  const summary = rows ? `${collected}/${legendaryRows.length} legendaries · ${at400} at 400 · ${at300} at 300+` : "Calculate to load";
 
   function sortBy(key: SortKey): void {
     if (key === sortKey) {
@@ -174,6 +203,7 @@ export default function CraftCounts({
     );
   }
 
+  const chanceHelp = "Additional manual crafts for a 50% chance of at least one legendary, starting from your current crafts and XP.";
   return (
     <details
       className={`${styles.prePlanDrawer} ${styles.craftCountsDrawer}`}
@@ -185,7 +215,7 @@ export default function CraftCounts({
           <span className={styles.prePlanCaret} aria-hidden="true">
             ▶
           </span>
-          <span>Craft counts</span>
+          <span>Craft Information</span>
         </span>
         <span className={styles.prePlanSummaryMeta}>{summary}</span>
       </summary>
@@ -195,14 +225,22 @@ export default function CraftCounts({
             Your crafts of each artifact so far. At 300 a craft costs its least; at 400 its shiny odds stop rising.
             {level != null && <> Shiny odds are for one craft at crafting level {level}, now and at 400.</>}
           </span>
-          <HelpTip label="Craft counts" more="/how-it-works#crafting">
+          <HelpTip label="Craft Information" more="/how-it-works#crafting">
             The GE discount grows with every craft of an item until 300 (10% of the base price). Shiny luck grows until
-            400 crafts. Aim for adds a craft-count goal under Keep for your goals, so the XP plan makes those crafts
-            first. Craft by hand what you want shiny: auto-crafted ingredients can&apos;t be.
+            400 crafts. Leggies counts owned legendary copies, including slotted ones. The 300 and 400 buttons add
+            craft-count goals. {chanceHelp} The 50% L button saves ingredients with Craft later enabled.
           </HelpTip>
         </div>
+        {sortedRows && (
+          <label className={styles.inputCheckbox}>
+            <input type="checkbox" checked={missingOnly} onChange={(event) => setMissingOnly(event.target.checked)} />
+            Missing legendaries only
+          </label>
+        )}
         {!sortedRows ? (
           <div className={styles.prePlanMeta}>Calculate to load your craft counts.</div>
+        ) : sortedRows.length === 0 ? (
+          <div className={styles.prePlanMeta}>You own every craftable legendary.</div>
         ) : (
           <div className={styles.craftCountsScroll}>
             <table className={`${styles.resultsTable} ${styles.craftCountsTable}`}>
@@ -210,9 +248,11 @@ export default function CraftCounts({
                 <tr>
                   {sortHeader("Artifact", "artifact", "Sort by family and tier")}
                   {sortHeader("Crafted", "crafted", "Sort by crafts so far", styles.num)}
+                  {sortHeader("Leggies", "owned", "Legendary copies owned, including slotted artifacts", styles.num)}
                   {sortHeader("Next craft", "price", "Sort by the next craft's GE price", styles.num)}
                   {sortHeader("To 300", "to300", "Crafts left until the GE discount stops growing", styles.num)}
                   {sortHeader("To 400", "to400", "Crafts left until shiny odds stop rising", styles.num)}
+                  {sortHeader("To 50% L", "toLegendary", chanceHelp, styles.num)}
                   <th>Shiny odds</th>
                   <th>Aim for</th>
                 </tr>
@@ -251,6 +291,11 @@ export default function CraftCounts({
                         </span>
                       </td>
                       <td className={styles.num}>{row.crafted.toLocaleString()}</td>
+                      <td className={styles.num}>
+                        {row.owned == null ? "–" : (
+                          <strong className={row.owned ? styles.legendaryOwned : styles.legendaryMissing}>{row.owned}</strong>
+                        )}
+                      </td>
                       <td
                         className={styles.num}
                         title={`${Math.round(row.discount * 100)}% off the base price${craftingSale ? ", with the 30% sale" : ""}`}
@@ -277,6 +322,11 @@ export default function CraftCounts({
                         ) : (
                           row.to400
                         )}
+                      </td>
+                      <td className={styles.num} title={chanceHelp}>
+                        {row.toLegendary == null ? "–" : row.toLegendary === Infinity
+                          ? `>${MAX_SHINY_GOAL_CRAFTS.toLocaleString()}`
+                          : row.toLegendary.toLocaleString()}
                       </td>
                       <td className={styles.craftCountOdds} title={oddsTitle || undefined}>
                         {top ? (
@@ -310,6 +360,22 @@ export default function CraftCounts({
                               {count}
                             </button>
                           ))}
+                          {row.legendaryGoal != null ? (
+                            <span className={styles.craftCountGoal}>Goal {row.legendaryGoal}% L</span>
+                          ) : row.toLegendary != null && (
+                            <button
+                              type="button"
+                              disabled={goalRowCount >= MAX_TARGET_ROWS || row.toLegendary === Infinity}
+                              onClick={() => onAimForLegendary(row.option.itemId)}
+                              title={goalRowCount >= MAX_TARGET_ROWS
+                                ? `Goals are full (${MAX_TARGET_ROWS} max)`
+                                : row.toLegendary === Infinity
+                                  ? "Chance exceeds the craft limit"
+                                  : `Save ingredients for a 50% chance of a legendary ${row.option.label} with Craft later`}
+                            >
+                              50% L
+                            </button>
+                          )}
                         </span>
                       </td>
                     </tr>

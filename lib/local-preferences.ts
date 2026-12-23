@@ -31,7 +31,8 @@ export const LOCAL_PREF_KEYS = {
   craftPrePlanSends: "eggincutils-craft-pre-plan-sends",
   craftIncludeInFlight: "eggincutils-craft-include-in-flight",
   craftGoalRows: "eggincutils-craft-goal-rows",
-  craftKeepScarce: "eggincutils-craft-keep-scarce",
+  // The original key also stored the automatic opt-in. Start everyone opted out once.
+  craftKeepScarce: "eggincutils-craft-keep-scarce-v2",
   craftGeBudget: "eggincutils-craft-ge-budget",
   plannerIncludeInventoryRare: "eggincutils-planner-include-inventory-rare",
   plannerIncludeInventoryEpic: "eggincutils-planner-include-inventory-epic",

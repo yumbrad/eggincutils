@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import { playerProfileSchema } from "./api-schemas";
 import { createDemoProfile } from "./demo-profile";
 import {
+  countLegendaryArtifacts,
   countShinyIngredients,
   craftCountsForSource,
   formatSpecName,
@@ -27,6 +28,20 @@ describe("formatSpecName", () => {
     expect(formatSpecName({ name: "UNKNOWN", level: "NORMAL" })).toBeNull();
     expect(formatSpecName({ name: "SHELL_STONE", level: "NOT_A_LEVEL" as unknown as string })).toBeNull();
     expect(formatSpecName({})).toBeNull();
+  });
+});
+
+describe("countLegendaryArtifacts", () => {
+  it("counts slotted and loose copies by tier even when shinies are excluded from crafting", () => {
+    const spec = { name: "LIGHT_OF_EGGENDIL", level: 3, rarity: "LEGENDARY" };
+    const items = [
+      { artifact: { spec, stones: [{ name: "TACHYON_STONE", level: 1 }] }, quantity: 1 },
+      { artifact: { spec }, quantity: 2 },
+      { artifact: { spec: { ...spec, rarity: "EPIC" } }, quantity: 4 },
+      { artifact: { spec: { ...spec, rarity: "COMMON" } }, quantity: 5 },
+    ];
+    expect(parseInventory(items, false, false)).toEqual({ light_of_eggendil_4: 5 });
+    expect(countLegendaryArtifacts(items)).toEqual({ light_of_eggendil_4: 3 });
   });
 });
 
